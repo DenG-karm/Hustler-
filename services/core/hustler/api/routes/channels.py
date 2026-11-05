@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import asdict, dataclass, field
+import json
 import os
 from pathlib import Path
+import re
 import shutil
-from typing import Annotated, Optional
+import subprocess
+from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import Field
@@ -13,23 +17,34 @@ from pydantic import Field
 from services.core.hustler.api.auth import verify_token
 from services.core.hustler.api.routes.pipeline import (
     AudioRequest,
+    StudioSubtitleStyle,
     _resolve_chat_llm,
+    _resolve_env_key,
     _write_valid_mp4_stub,
     generate_audio,
 )
 from services.core.hustler.db import Database
 from services.core.hustler.domain.models.profile import RenderProfile
-from services.core.hustler.domain.models.template import (
-    AssetType,
-    RecoveryStrategy,
-    RenderConfig,
-    SafeZone,
-    SlotSpec,
-    TemplateSpec,
+from services.core.hustler.generators.timeline_compiler import (
+    MIN_CLIP_SEC,
+    AudioMixSpec,
+    SlotClip,
+    TimelineCompiler,
+    has_audio_stream,
 )
-from services.core.hustler.generators.ffmpeg_compiler import FFmpegCompiler
+from services.core.hustler.infrastructure.youtube_downloader import YouTubeDownloader
+from services.core.hustler.providers.transcript import TranscriptProvider
+from services.core.hustler.services.channel_profile import (
+    ChannelProfile,
+    build_channel_nle_presets,
+    build_channel_profile,
+)
 from services.core.hustler.services.channel_stats import fetch_channel_live_stats
-from services.core.hustler.storage.channels import Channel, ChannelRepository
+from services.core.hustler.storage.channels import Channel, ChannelRepository, ChannelTemplate
+
+import structlog
+
+logger = structlog.get_logger()
 
 router = APIRouter(dependencies=[Depends(verify_token)])
 
@@ -55,6 +70,9 @@ class ChannelResponse:
     metrics: dict[str, int | float] = field(default_factory=_default_metrics)
 
 
+_VALID_LAYOUTS: frozenset[str] = frozenset({"fullscreen", "split_vertical", "center_overlay"})
+
+
 @dataclass
 class TemplateSlotPayload:
     slot_id: str
@@ -64,9 +82,15 @@ class TemplateSlotPayload:
     start_sec: float = 0.0
     end_sec: float = 5.0
     layout: str = "fullscreen"
+    media_type_b: str = "image"
+    media_path_b: str = ""
     prompt: str = ""
     directive: str = ""
     subtitle: str = ""
+    fitMode: Optional[str] = "cover"
+    transition: Optional[str] = "crossfade"
+    motionEffect: Optional[str] = "zoom_in"
+    keepTemplateAudio: Optional[bool] = True
 
 
 @dataclass
@@ -87,6 +111,11 @@ class TemplateUpdateRequest:
     narration_script: Optional[str] = None
     subtitle_cues: Optional[list[dict[str, object]]] = None
     voice_id: Optional[str] = None
+    transition: Optional[str] = None
+    motionEffect: Optional[str] = None
+    keepTemplateAudio: Optional[bool] = None
+    subtitle: Optional[str] = None
+    fitMode: Optional[str] = None
 
 
 @dataclass
@@ -101,12 +130,103 @@ class TemplateTtsRequest:
     narration_script: Optional[str] = None
     voice_id: Optional[str] = None
     profile: str = "DRAFT"
+    mode: Literal["blueprint", "broll"] = "blueprint"
+    subtitle_style: Optional[StudioSubtitleStyle] = None
+    original_audio: bool = True
+    auto_ducking: bool = True
+    template_volume: Annotated[int, Field(ge=0, le=100)] = 80
+    voice_volume: Annotated[int, Field(ge=0, le=100)] = 100
 
 
 @dataclass
 class TemplateTtsOnlyRequest:
     narration_script: Optional[str] = None
     voice_id: Optional[str] = None
+    subtitle_style: Optional[StudioSubtitleStyle] = None
+
+
+@dataclass
+class MediaUploadRequest:
+    filename: str
+    content_base64: str = ""
+    source_path: str = ""
+
+
+@dataclass
+class TemplateFromUrlRequest:
+    url: Annotated[str, Field(min_length=5)]
+    title: str = ""
+    duration_sec: float = 18.0
+
+
+@dataclass
+class ChannelProfileOverrideRequest:
+    niche_label: Optional[str] = None
+    content_style: Optional[str] = None
+    audience: Optional[str] = None
+    tone: Optional[str] = None
+    niche_keywords: Optional[list[str]] = None
+    visual_subject_en: Optional[str] = None
+
+
+@dataclass
+class SlotRegenerateRequest:
+    slot_index: int = 0
+    topic: str = ""
+    instruction: str = ""
+
+
+@dataclass
+class SystemConfigUpdateRequest:
+    gemini_api_key: Optional[str] = None
+    groq_api_key: Optional[str] = None
+    elevenlabs_api_key: Optional[str] = None
+
+
+def _mask_key(val: str) -> str:
+    clean = val.strip()
+    if not clean:
+        return ""
+    return f"{clean[:4]}...{clean[-4:]}" if len(clean) >= 8 else "****"
+
+
+def _build_system_config() -> dict[str, object]:
+    gemini_key = _resolve_env_key("GEMINI_API_KEY")
+    groq_key = _resolve_env_key("GROQ_API_KEY")
+    eleven_key = _resolve_env_key("ELEVENLABS_API_KEY")
+    engine = "gemini" if gemini_key else ("groq" if groq_key else "local_deterministic")
+    ffmpeg_ok = bool(shutil.which("ffmpeg"))
+    ffprobe_ok = bool(shutil.which("ffprobe"))
+    ytdlp_ok = bool(shutil.which("yt-dlp"))
+    return {
+        "gemini_configured": bool(gemini_key),
+        "gemini_masked": _mask_key(gemini_key),
+        "groq_configured": bool(groq_key),
+        "groq_masked": _mask_key(groq_key),
+        "elevenlabs_configured": bool(eleven_key),
+        "elevenlabs_masked": _mask_key(eleven_key),
+        "active_llm_engine": engine,
+        "ffmpeg_available": ffmpeg_ok,
+        "ffprobe_available": ffprobe_ok,
+        "ytdlp_available": ytdlp_ok,
+        "ffmpeg_ready": ffmpeg_ok,
+        "ffprobe_ready": ffprobe_ok,
+        "ytdlp_ready": ytdlp_ok,
+    }
+
+
+def _persist_env_updates(updates: dict[str, str]) -> None:
+    for k, v in updates.items():
+        os.environ[k] = v
+    env_path = Path(__file__).resolve().parents[5] / ".env"
+    existing = env_path.read_text(encoding="utf-8", errors="ignore").splitlines() if env_path.is_file() else []
+    kept = [ln for ln in existing if not any(ln.strip().startswith(f"{k}=") for k in updates)]
+    for k, v in updates.items():
+        kept.append(f"{k}={v}")
+    try:
+        env_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _repo(request: Request) -> ChannelRepository:
@@ -136,6 +256,31 @@ def _to_response(
         created_at=channel.created_at,
         metrics=merged,
     )
+
+
+@router.get("/channels/system-config")
+async def get_system_config(request: Request) -> dict[str, object]:
+    _ = _repo(request)
+    return _build_system_config()
+
+
+@router.post("/channels/system-config")
+async def update_system_config(
+    payload: SystemConfigUpdateRequest, request: Request
+) -> dict[str, object]:
+    _ = _repo(request)
+    updates: dict[str, str] = {}
+    if payload.gemini_api_key is not None:
+        updates["GEMINI_API_KEY"] = payload.gemini_api_key.strip()
+    if payload.groq_api_key is not None:
+        updates["GROQ_API_KEY"] = payload.groq_api_key.strip()
+    if payload.elevenlabs_api_key is not None:
+        updates["ELEVENLABS_API_KEY"] = payload.elevenlabs_api_key.strip()
+    if updates:
+        _persist_env_updates(updates)
+    request.app.state.chat_llm_port = None
+    request.app.state.tts_port = None
+    return _build_system_config()
 
 
 @router.get("/channels", response_model=list[ChannelResponse])
@@ -231,6 +376,82 @@ async def get_channel_live_stats(
     }
 
 
+async def _get_or_build_channel_profile(
+    repo: ChannelRepository,
+    channel: Channel,
+    request: Request,
+    force_refresh: bool = False,
+) -> ChannelProfile:
+    if not force_refresh and channel.profile_json:
+        try:
+            data = json.loads(channel.profile_json)
+            if isinstance(data, dict):
+                return ChannelProfile.from_dict(data)
+        except Exception:
+            pass
+
+    live_stats: Optional[dict[str, object]] = None
+    try:
+        live_stats = await fetch_channel_live_stats(channel.channel_url)
+    except Exception as e:
+        logger.warning("live_stats_fetch_failed_for_profile", error=str(e), channel_id=channel.id)
+
+    llm = _resolve_chat_llm(request)
+    profile = await build_channel_profile(channel, live_stats=live_stats, llm=llm)
+    await repo.save_profile(channel.id, json.dumps(profile.to_dict(), ensure_ascii=False))
+    return profile
+
+
+@router.get("/channels/{channel_id}/profile")
+async def get_channel_profile_endpoint(channel_id: str, request: Request) -> dict[str, object]:
+    repo = _repo(request)
+    channel = await repo.get_by_id(channel_id)
+    if channel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Kanal bulunamadı: {channel_id}")
+    profile = await _get_or_build_channel_profile(repo, channel, request, force_refresh=False)
+    return profile.to_dict()
+
+
+@router.post("/channels/{channel_id}/profile/refresh")
+async def refresh_channel_profile_endpoint(channel_id: str, request: Request) -> dict[str, object]:
+    repo = _repo(request)
+    channel = await repo.get_by_id(channel_id)
+    if channel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Kanal bulunamadı: {channel_id}")
+    profile = await _get_or_build_channel_profile(repo, channel, request, force_refresh=True)
+    return profile.to_dict()
+
+
+@router.post("/channels/{channel_id}/profile")
+async def override_channel_profile_endpoint(
+    channel_id: str, payload: ChannelProfileOverrideRequest, request: Request
+) -> dict[str, object]:
+    repo = _repo(request)
+    channel = await repo.get_by_id(channel_id)
+    if channel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Kanal bulunamadı: {channel_id}")
+    current = await _get_or_build_channel_profile(repo, channel, request, force_refresh=False)
+    cur_dict = current.to_dict()
+    if payload.niche_label is not None and payload.niche_label.strip():
+        cur_dict["niche_label"] = payload.niche_label.strip()
+    if payload.content_style is not None and payload.content_style.strip():
+        cur_dict["content_style"] = payload.content_style.strip()
+    if payload.audience is not None and payload.audience.strip():
+        cur_dict["audience"] = payload.audience.strip()
+    if payload.tone is not None and payload.tone.strip():
+        cur_dict["tone"] = payload.tone.strip()
+    if payload.niche_keywords is not None:
+        cur_dict["niche_keywords"] = [str(k).strip() for k in payload.niche_keywords if str(k).strip()]
+    if payload.visual_subject_en is not None and payload.visual_subject_en.strip():
+        cur_dict["visual_subject_en"] = payload.visual_subject_en.strip()
+    cur_dict["source"] = "user_override"
+    cur_dict["confidence"] = 1.0
+
+    updated_profile = ChannelProfile.from_dict(cur_dict)
+    await repo.save_profile(channel.id, json.dumps(updated_profile.to_dict(), ensure_ascii=False))
+    return updated_profile.to_dict()
+
+
 ELEVENLABS_VOICES: list[dict[str, str]] = [
     {"voice_id": "21m00Tcm4TlvDq8ikWAM", "name": "Rachel — Dinamik & Net (Reels/Shorts)"},
     {"voice_id": "pNInz6obpgDQGcFmaJgB", "name": "Adam — Derin & Belgesel Tonu"},
@@ -239,39 +460,108 @@ ELEVENLABS_VOICES: list[dict[str, str]] = [
 ]
 
 
+def _resolve_video_file(base_video_path: str) -> Optional[Path]:
+    raw = base_video_path.strip()
+    if not raw:
+        return None
+    name = Path(raw).name
+    media_root = Path("assets/channel_media")
+    extra = list(media_root.glob(f"*/{name}")) if media_root.is_dir() else []
+    for candidate in (Path(raw), Path("assets/video") / name, *extra):
+        if candidate.is_file() and candidate.stat().st_size > 256:
+            return candidate
+    return None
+
+
+def _probe_media_meta(video_file: Path, fallback_duration: float) -> tuple[float, bool]:
+    dur = max(6.0, fallback_duration)
+    if not shutil.which("ffprobe"):
+        return round(dur, 1), True
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(video_file)],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        data = json.loads(proc.stdout or "{}")
+        fmt_dur = float(str(data.get("format", {}).get("duration", 0.0) or 0.0))
+        if fmt_dur > 1.0:
+            dur = round(fmt_dur, 1)
+        streams = data.get("streams")
+        has_audio = any(isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams) if isinstance(streams, list) else True
+        return dur, has_audio
+    except Exception:
+        return round(dur, 1), True
+
+
+def _detect_scene_cuts(video_file: Path, duration: float) -> list[float]:
+    if not shutil.which("ffmpeg"):
+        return []
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-nostdin", "-i", str(video_file), "-vf", "select='gt(scene,0.22)',showinfo", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        raw_times = [round(float(m), 1) for m in re.findall(r"pts_time:([0-9]+(?:\.[0-9]+)?)", proc.stderr or "")]
+        cuts: list[float] = []
+        for t in sorted(set(raw_times)):
+            if 0.6 <= t <= duration - 0.6 and (not cuts or t - cuts[-1] >= 0.7):
+                cuts.append(t)
+        return cuts[:15]
+    except Exception:
+        return []
+
+
+def _build_slot_item(idx: int, total: int, start_t: float, end_t: float) -> dict[str, object]:
+    seg = round(max(0.5, end_t - start_t), 1)
+    transition = "zoom" if idx == 0 else ("whip" if seg < 1.8 else ("crossfade" if idx % 2 == 1 else "cut"))
+    motion = ("zoom_in", "zoom_out", "pulse", "zoom_in")[idx % 4]
+    role = "Kanca / Giriş" if idx == 0 else ("Kapanış & Vurgu" if idx == total - 1 else f"Gelişme Sahnesi {idx}")
+    return {
+        "slot_id": f"slot_{idx + 1}",
+        "label": f"#{idx + 1} {role}",
+        "media_type": "video" if idx % 2 == 1 else "image",
+        "media_path": "",
+        "start_sec": round(start_t, 1),
+        "end_sec": round(end_t, 1),
+        "layout": "fullscreen",
+        "transition": transition,
+        "motionEffect": motion,
+        "keepTemplateAudio": True,
+        "fitMode": "cover",
+        "directive": f"9:16 dikey kurgu ({seg}s), {transition} geçişi ve {motion} kamera hareketi.",
+        "prompt": "Cinematic vertical 9:16 shot, dramatic volumetric lighting, 8k photorealistic --ar 9:16 --v 6.0",
+        "subtitle": "",
+    }
+
+
+def _deconstruct_template_video(
+    base_video_path: str, fallback_duration: float = 15.0
+) -> tuple[float, list[dict[str, object]], bool]:
+    dur = max(6.0, fallback_duration)
+    has_audio = True
+    cuts: list[float] = []
+    vfile = _resolve_video_file(base_video_path)
+    if vfile is not None:
+        dur, has_audio = _probe_media_meta(vfile, dur)
+        cuts = _detect_scene_cuts(vfile, dur)
+    if not cuts:
+        s1 = round(min(3.0, dur * 0.25), 1)
+        s2 = round(min(dur - 2.0, dur * 0.75), 1)
+        cuts = [s1, s2]
+    points = [0.0, *cuts, round(dur, 1)]
+    total = len(points) - 1
+    slots = [_build_slot_item(i, total, points[i], points[i + 1]) for i in range(total)]
+    return round(dur, 1), slots, has_audio
+
+
 def _default_template_slots(duration_sec: float) -> list[dict[str, object]]:
-    d = max(6.0, duration_sec)
-    s1 = round(min(3.0, d * 0.25), 1)
-    s2 = round(min(d - 2.0, d * 0.75), 1)
-    return [
-        {
-            "slot_id": "slot_1",
-            "label": "Kanca / Giriş Görseli (Fotoğraf veya Video)",
-            "media_type": "image",
-            "media_path": "",
-            "start_sec": 0.0,
-            "end_sec": s1,
-            "layout": "overlay_center",
-        },
-        {
-            "slot_id": "slot_2",
-            "label": "Ana Gövde B-Roll (Fotoğraf veya Video)",
-            "media_type": "video",
-            "media_path": "",
-            "start_sec": s1,
-            "end_sec": s2,
-            "layout": "fullscreen",
-        },
-        {
-            "slot_id": "slot_3",
-            "label": "Kapanış / Vurgu Katmanı",
-            "media_type": "image",
-            "media_path": "",
-            "start_sec": s2,
-            "end_sec": round(d, 1),
-            "layout": "split_top",
-        },
-    ]
+    return _deconstruct_template_video("", duration_sec)[1]
 
 
 def _build_template_cues(narration: str, duration_sec: float) -> list[dict[str, object]]:
@@ -293,13 +583,167 @@ def _build_template_cues(narration: str, duration_sec: float) -> list[dict[str, 
     return cues
 
 
+def _p_slot(
+    idx: int,
+    label: str,
+    start_t: float,
+    end_t: float,
+    layout: str,
+    transition: str,
+    motion: str,
+    directive: str,
+    subtitle: str = "",
+    prompt: str = "",
+) -> dict[str, object]:
+    return {
+        "slot_id": f"slot_{idx}",
+        "label": f"#{idx} {label}",
+        "media_type": "video" if idx % 2 == 0 else "image",
+        "media_path": "",
+        "start_sec": start_t,
+        "end_sec": end_t,
+        "layout": layout,
+        "transition": transition,
+        "motionEffect": motion,
+        "keepTemplateAudio": True,
+        "fitMode": "cover",
+        "directive": directive,
+        "prompt": prompt or "Cinematic vertical 9:16 shot, dramatic volumetric lighting, 8k photorealistic --ar 9:16 --v 6.0",
+        "subtitle": subtitle,
+    }
+
+
+@router.post("/channels/{channel_id}/media-upload")
+async def upload_channel_media(
+    channel_id: str, payload: MediaUploadRequest, request: Request
+) -> dict[str, object]:
+    _ = _repo(request)
+    safe_ch = re.sub(r"[^a-zA-Z0-9._-]", "_", channel_id) or "default"
+    media_dir = Path("assets/channel_media") / safe_ch
+    media_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", Path(payload.filename or "media.mp4").name) or "media.mp4"
+    dest = media_dir / safe_name
+    src = Path(payload.source_path.strip()) if payload.source_path.strip() else None
+    if src is not None and src.is_file():
+        if src.resolve() != dest.resolve():
+            shutil.copy2(src, dest)
+    elif payload.content_base64.strip():
+        raw_b64 = payload.content_base64.strip().split(",")[-1]
+        dest.write_bytes(base64.b64decode(raw_b64))
+    else:
+        _write_valid_mp4_stub(dest)
+    dur, has_audio = _probe_media_meta(dest, 15.0)
+    return {"stored_path": dest.as_posix(), "duration_sec": dur, "has_original_audio": has_audio}
+
+
+def _extract_yt_video_id(url: str) -> str:
+    for pat in (r"shorts/([a-zA-Z0-9_-]{6,})", r"v=([a-zA-Z0-9_-]{6,})", r"youtu\.be/([a-zA-Z0-9_-]{6,})"):
+        m = re.search(pat, url)
+        if m:
+            return m.group(1)
+    clean = re.sub(r"[^a-zA-Z0-9_-]", "", Path(url).stem)
+    return clean[:16] if len(clean) >= 6 else "shorts_clone"
+
+
+async def _download_or_stub_video(channel_id: str, url: str, video_id: str) -> str:
+    safe_ch = re.sub(r"[^a-zA-Z0-9._-]", "_", channel_id) or "default"
+    dl_dir = Path("assets/channel_media") / safe_ch
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        dl = YouTubeDownloader(download_dir=dl_dir.as_posix(), timeout_sec=45.0)
+        path_str = await dl.download(url, kind="video")
+        if path_str and Path(path_str).is_file():
+            return Path(path_str).as_posix()
+    except Exception:
+        pass
+    hook = Path("assets/video/hook.mp4")
+    dest = dl_dir / f"{video_id}.mp4"
+    if hook.is_file() and hook.stat().st_size > 256:
+        shutil.copy2(hook, dest)
+    elif not dest.is_file():
+        _write_valid_mp4_stub(dest)
+    return dest.as_posix()
+
+
+async def _fetch_yt_transcript(video_id: str) -> str:
+    try:
+        res = await TranscriptProvider(target_language="tr").get_transcript(video_id)
+        if res.text and res.text.strip():
+            return res.text.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _apply_transcript_to_slots(
+    slots: list[dict[str, object]], transcript: str, dur: float
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    words = transcript.split()
+    total = max(1, len(slots))
+    chunk_sz = max(1, (len(words) + total - 1) // total)
+    cues: list[dict[str, object]] = []
+    for i, s in enumerate(slots):
+        part = " ".join(words[i * chunk_sz : (i + 1) * chunk_sz]).strip()
+        if not part and words:
+            part = words[-1]
+        s["subtitle"] = part
+        cues.append({
+            "index": i + 1,
+            "start_sec": float(str(s.get("start_sec", 0.0))),
+            "end_sec": float(str(s.get("end_sec", round(dur, 1)))),
+            "text": part,
+        })
+    return slots, cues
+
+
+@router.post("/channels/{channel_id}/templates/from-url", status_code=status.HTTP_201_CREATED)
+async def create_template_from_url(
+    channel_id: str, payload: TemplateFromUrlRequest, request: Request
+) -> dict[str, object]:
+    repo = _repo(request)
+    channel = await repo.get_by_id(channel_id)
+    if channel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Kanal bulunamadı: {channel_id}")
+    video_id = _extract_yt_video_id(payload.url.strip())
+    video_path = await _download_or_stub_video(channel_id, payload.url.strip(), video_id)
+    detected_dur, slots, has_orig_audio = _deconstruct_template_video(video_path, payload.duration_sec)
+    narration = await _fetch_yt_transcript(video_id)
+    cues: list[dict[str, object]] = []
+    if narration:
+        slots, cues = _apply_transcript_to_slots(slots, narration, detected_dur)
+    title = payload.title.strip() or f"Shorts Klon #{video_id[:8]}"
+    tpl = await repo.create_template(
+        channel_id=channel_id,
+        title=title,
+        base_video_path=video_path,
+        duration_sec=detected_dur,
+        slots=slots,
+        narration_script=narration,
+    )
+    if cues:
+        tpl = await repo.update_template(channel_id, tpl.id, subtitle_cues=cues) or tpl
+    tpl_dict = tpl.to_dict()
+    tpl_dict["has_original_audio"] = has_orig_audio
+    return {
+        "template": tpl_dict,
+        "extracted_cuts": len(slots),
+        "transcript_found": bool(narration),
+    }
+
+
 @router.get("/channels/{channel_id}/templates")
 async def list_channel_templates(channel_id: str, request: Request) -> dict[str, object]:
     repo = _repo(request)
+    channel = await repo.get_by_id(channel_id)
+    if channel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Kanal bulunamadı: {channel_id}")
+    profile = await _get_or_build_channel_profile(repo, channel, request, force_refresh=False)
     templates = await repo.list_templates(channel_id)
+    presets = build_channel_nle_presets(profile)
     return {
         "channel_id": channel_id,
         "templates": [t.to_dict() for t in templates],
+        "presets": presets,
         "voices": ELEVENLABS_VOICES,
         "elevenlabs_configured": bool(os.environ.get("ELEVENLABS_API_KEY")),
     }
@@ -313,17 +757,38 @@ async def create_channel_template(
     channel = await repo.get_by_id(channel_id)
     if channel is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Kanal bulunamadı: {channel_id}")
-    slots = [asdict(s) for s in payload.slots] if payload.slots else _default_template_slots(payload.duration_sec)
+    detected_dur, detected_slots, has_orig_audio = _deconstruct_template_video(
+        payload.base_video_path, payload.duration_sec
+    )
+    slots = [asdict(s) for s in payload.slots] if payload.slots else detected_slots
     tpl = await repo.create_template(
         channel_id=channel_id,
         title=payload.title.strip(),
         base_video_path=payload.base_video_path.strip(),
-        duration_sec=payload.duration_sec,
+        duration_sec=detected_dur,
         slots=slots,
         narration_script=payload.narration_script.strip(),
         voice_id=payload.voice_id.strip() or "21m00Tcm4TlvDq8ikWAM",
     )
-    return {"template": tpl.to_dict(), "voices": ELEVENLABS_VOICES}
+    tpl_dict = tpl.to_dict()
+    tpl_dict["has_original_audio"] = has_orig_audio
+    return {"template": tpl_dict, "voices": ELEVENLABS_VOICES}
+
+
+async def _ensure_template(
+    repo: ChannelRepository, channel_id: str, template_id: str, title: str = "Serbest Kurgu"
+) -> Optional[ChannelTemplate]:
+    tpl = await repo.get_template(channel_id, template_id)
+    if tpl is None and template_id.startswith("free_"):
+        tpl = await repo.create_template(
+            channel_id=channel_id,
+            title=title or "Serbest Kurgu",
+            base_video_path="",
+            duration_sec=30.0,
+            slots=_default_template_slots(30.0),
+            template_id=template_id,
+        )
+    return tpl
 
 
 @router.post("/channels/{channel_id}/templates/{template_id}/update")
@@ -331,6 +796,7 @@ async def update_channel_template(
     channel_id: str, template_id: str, payload: TemplateUpdateRequest, request: Request
 ) -> dict[str, object]:
     repo = _repo(request)
+    await _ensure_template(repo, channel_id, template_id, title=payload.title or "Serbest Kurgu")
     slots = [asdict(s) for s in payload.slots] if payload.slots is not None else None
     updated = await repo.update_template(
         channel_id,
@@ -357,63 +823,156 @@ async def delete_channel_template(
     return {"status": "deleted", "template_id": template_id}
 
 
+SHOT_SPECS: tuple[tuple[str, str], ...] = (
+    (
+        "Extreme close-up vertical 9:16 macro shot, dramatic low-key rim lighting, high-contrast visual hook",
+        "shocking opening macro detail locking viewer attention in first 2 seconds",
+    ),
+    (
+        "Medium eye-level vertical 9:16 shot, tense atmospheric shadows, cold cinematic color grading",
+        "hidden tension and problematic reality revealed in the environment",
+    ),
+    (
+        "Overhead flat-lay vertical 9:16 composition, glowing holographic data lines and precision details",
+        "undeniable analytical evidence and sharp geometric visual proof",
+    ),
+    (
+        "Split-lighting vertical 9:16 frame, stark contrast between old and modern elements, deep shadows",
+        "side-by-side paradigm shift between outdated method and new reality",
+    ),
+    (
+        "35mm dynamic dolly-in vertical 9:16 shot, exposed intricate internal mechanism, volumetric light beams",
+        "core internal mechanism operating in razor-sharp micro detail",
+    ),
+    (
+        "Dutch-angle dramatic vertical 9:16 perspective, unexpected reveal in foreground, neon accent rim light",
+        "plot twist visual counter-evidence breaking conventional expectations",
+    ),
+    (
+        "Wide low-angle hero vertical 9:16 shot, intense golden and cyan volumetric lighting, maximum visual impact",
+        "climactic turning point with epic scale and dramatic illumination",
+    ),
+    (
+        "Symmetrical golden-ratio vertical 9:16 studio frame, clean minimalist depth of field, razor-sharp focus",
+        "resolved master composition leaving a lasting impression for loop transition",
+    ),
+)
+
+STORY_BEATS: tuple[tuple[str, str], ...] = (
+    ("Kanca: Alışılmışı Kıran Görsel Şok", "Dikey 9:16 yakın plan, 1.3x hızlı yaklaşma, yüksek kontrast sinematik aydınlatma"),
+    ("Gizli Problem & Agitasyon", "Göz seviyesi sabit kadraj, hafif titreşim efekti, perde arkasındaki gerilimi vurgulayan soğuk palet"),
+    ("Şok Edici İstatistik / Veri", "Hızlı kesme, 9:16 veri katmanı, parlayan optik çizgiler ve somut kanıt gösterimi"),
+    ("Zıtlık Karşılaştırması", "Dikey bölünmüş kompozisyon, eski yöntem ile yeni gerçeklik arasındaki çarpıcı kontrast"),
+    ("Mekanizma Analizi", "Makro yakın plan, iç mekanizmaya odaklanan dinamik kaydırma (dolly-in), teknik mikro detay"),
+    ("Ters Köşe Kanıtı", "Hızlı geçiş (whip pan), izleyicinin ezberini bozan beklenmedik görsel kanıt karesi"),
+    ("Zirve Noktası (Climax)", "Kurgunun en yüksek görsel enerjisi, dramatik ışık patlaması ve merkezi odaklanma"),
+    ("Çözüm & Büyük Çıkarım", "Merkezi altın oran yerleşimi, sade ve güçlü stüdyo ışığı, akılda kalıcı kompozisyon"),
+    ("Tutunma Döngüsü (Loop)", "Videonun açılış karesine bağlanan döngüsel hareket, tekrar izletmeyi maksimize eden ritim"),
+    ("Kapanış & Yorum Çağrısı", "Son sahne, izleyiciyi doğrudan soruyla yorum yazmaya iten net kapanış kadrajı"),
+)
+
+
+def _split_topic_hook(topic: str) -> tuple[str, str]:
+    for sep in (" — ", " - "):
+        if sep in topic:
+            left, right = topic.split(sep, 1)
+            return left.strip() or topic.strip(), right.strip()
+    return topic.strip(), ""
+
+
+def _slot_subtitle_by_role(
+    idx: int,
+    main_topic: str,
+    hook_hint: str,
+    niche: str,
+    style: str,
+) -> str:
+    templates = (
+        f"{main_topic}{f' ({hook_hint})' if hook_hint else ''} dosyasında herkesin gözden kaçırdığı o ilk kritik gerçek.",
+        f"Çünkü {niche} dünyasında perde arkasında işleyen asıl mekanizma tahmin edilenden çok farklı.",
+        f"{main_topic} araştırmalarında ortaya çıkan bu somut göstergeler tüm ezberleri bozuyor.",
+        f"Eski yöntemleri takip edenler kaybederken, yeni {style} yaklaşımını çözenler hızla öne geçiyor.",
+        f"İşin sırrı, {main_topic} sürecini doğrudan yönlendiren bu temel dinamikte saklı.",
+        f"Çoğu kişinin gözden kaçırdığı bu beklenmedik kırılma, {main_topic} tablosunu baştan yazıyor.",
+        f"İşte {niche} analizinde tüm dengeleri değiştiren o zirve noktası ve kritik eşik.",
+        f"Doğru stratejiyi benimsediğinizde {main_topic} konusundaki tüm parçalar yerine oturuyor.",
+        f"{main_topic} dosyasının açılış karesine döndüğümüzde tablo kusursuzca netleşiyor.",
+        f"Peki sizce {main_topic} ve {niche} alanındaki bu gelişme nereye varacak? Yorumlarda tartışalım.",
+    )
+    return templates[idx % len(templates)]
+
+
+def _build_slot_content(
+    idx: int,
+    role_label: str,
+    base_directive: str,
+    seg_dur: float,
+    main_topic: str,
+    hook_hint: str,
+    profile: ChannelProfile,
+    instruction: str = "",
+) -> tuple[str, str, str]:
+    target_words = max(4, int(round(seg_dur * 2.4)))
+    niche = profile.niche_label
+    style = profile.content_style
+
+    sub = _slot_subtitle_by_role(idx, main_topic, hook_hint, niche, style)
+    directive = f"{base_directive} | Süre: {seg_dur:.1f}s (~{target_words} kelime) | Niş: {niche} ({style})"
+    if instruction.strip():
+        directive = f"{directive} | Not: {instruction.strip()}"
+        sub = f"{sub} ({instruction.strip()})"
+
+    cam_spec, action_focus = SHOT_SPECS[idx % len(SHOT_SPECS)]
+    prompt = (
+        f"{cam_spec}, {profile.visual_subject_en} illustrating {main_topic}, scene {idx + 1} ({role_label}): "
+        f"{action_focus}, {niche} visual context, hyperdetailed 8k commercial photography, photorealistic "
+        f"--ar 9:16 --style raw --v 6.0 --no text, watermark, letters, typography, blurry, lowres"
+    )
+    return sub, directive, prompt
+
+
+def _resolve_slot_timing_and_label(
+    idx: int,
+    count: int,
+    dur: float,
+    step: float,
+    cursor: float,
+    prev: dict[str, object],
+    preserve: bool,
+) -> tuple[float, float, str, str]:
+    default_label, base_directive = STORY_BEATS[idx % len(STORY_BEATS)]
+    if preserve:
+        start_t = float(str(prev.get("start_sec", round(cursor, 1))))
+        end_t = float(str(prev.get("end_sec", round(min(dur, cursor + step), 1) if idx < count - 1 else dur)))
+        raw_lbl = str(prev.get("label") or f"#{idx + 1} {default_label}").strip()
+        clean_role = re.sub(r"^#\d+\s*", "", raw_lbl).strip() or default_label
+        full_label = raw_lbl if raw_lbl.startswith("#") else f"#{idx + 1} {clean_role}"
+    else:
+        start_t = round(cursor, 1)
+        end_t = round(min(dur, cursor + step), 1) if idx < count - 1 else dur
+        clean_role = default_label
+        full_label = f"#{idx + 1} {default_label}"
+    end_safe = max(round(start_t + 0.5, 1), end_t)
+    return start_t, end_safe, full_label, base_directive
+
+
 def _generate_mathematical_storyboard(
-    channel_name: str,
-    channel_desc: str,
+    profile: ChannelProfile,
     topic: str,
     duration_sec: float,
     slot_count: Optional[int] = None,
     tone: str = "energetic",
+    existing_slots: Optional[list[dict[str, object]]] = None,
 ) -> tuple[list[dict[str, object]], str, list[dict[str, object]], str, str, str]:
     dur = round(max(6.0, duration_sec), 1)
-    count = max(4, min(16, slot_count if slot_count is not None else 10))
+    preserve = bool(slot_count is None and existing_slots and len(existing_slots) > 0)
+    base_list = list(existing_slots or [])
+    count = len(base_list) if preserve else max(4, min(16, slot_count if slot_count is not None else 10))
     step = round(dur / count, 1)
 
-    desc_l = f"{channel_name} {channel_desc} {topic}".lower()
-    if any(k in desc_l for k in ("finans", "para", "borsa", "yatırım", "kripto", "bitcoin", "hisse")):
-        target_audience = "Finans, borsa ve kripto piyasalarında gizli fırsat arayan analitik izleyiciler"
-        niche_subj = "financial breakthrough, gold and high-stakes market volatility"
-    elif any(k in desc_l for k in ("bilim", "tarih", "gizem", "uzay", "fizik", "arkeoloji")):
-        target_audience = "Tarihin ve bilimin perde arkasındaki gerçekleri merak eden araştırmacı kitle"
-        niche_subj = "ancient artifact, deep space anomaly and cosmic scientific discovery"
-    elif any(k in desc_l for k in ("yazılım", "yapay zeka", "kod", "teknoloji", "çip")):
-        target_audience = "Yapay zeka ve yeni nesil teknolojileri yakından takip eden vizyoner kitle"
-        niche_subj = "advanced neural network, futuristic quantum microchip and robotic interface"
-    elif any(k in desc_l for k in ("motivasyon", "girişim", "iş", "kariyer", "psikoloji")):
-        target_audience = "Kariyerinde ve zihinsel gelişiminde sıçrama yapmak isteyen girişimci kitle"
-        niche_subj = "dramatic boardroom decision, solitary thinker and psychological resilience"
-    else:
-        target_audience = "Yüksek bilgi yoğunluğu ve hızlı görsel dinamizm bekleyen Shorts izleyicileri"
-        niche_subj = "intriguing dynamic scene with high contrast and explosive visual energy"
-
-    viral_formula = "Alışılmışı Kıran Kanca (0-2s) → Şok Edici Gerçek → Mikro Kanıtlar → Çözüm & Yorum Tetikleyici"
-    pacing_cadence = f"~{round(dur / count, 1)}s/kesim ({count} Sahne)"
-
-    beats = [
-        ("Kanca: Alışılmışı Kıran Görsel Şok", "Dikey 9:16 yakın plan, 1.3x hızlı yaklaşma, yüksek kontrast sinematik aydınlatma, ilk 2 saniyede izleyiciyi ekrana kilitleyen görsel şok."),
-        ("Gizli Problem & Agitasyon", "Göz seviyesi sabit kadraj, hafif titreşim efekti, konunun ciddiyetini ve perde arkasındaki tehlikeyi vurgulayan soğuk renk paleti."),
-        ("Şok Edici İstatistik / Veri", "Hızlı kesme, 9:16 infografik/veri katmanı, parlayan neon çizgiler ve tartışmasız sayısal kanıt gösterimi."),
-        ("Zıtlık Karşılaştırması", "Dikey bölünmüş ekran kompozisyonu, eski yöntem ile yeni gerçeklik arasındaki çarpıcı kontrast."),
-        ("Mekanizma Analizi", "Makro yakın plan, iç mekanizmaya odaklanan dinamik kaydırma (dolly-in), teknik merak uyandıran mikro detay."),
-        ("Ters Köşe Kanıtı", "Hızlı geçiş (whip pan), izleyicinin ezberini bozan beklenmedik görsel detay ve kanıt karesi."),
-        ("Zirve Noktası (Climax)", "Kurgunun en yüksek görsel enerjisi, dramatik ışık patlaması ve merkezi odaklanma."),
-        ("Çözüm & Büyük Çıkarım", "Merkezi altın oran yerleşimi, sade ve güçlü stüdyo ışığı, akılda kalıcı estetik kompozisyon."),
-        ("Tutunma Döngüsü (Loop)", "Videonun açılış karesine bağlanan döngüsel hareket, izleme süresini ve tekrar izletmeyi maksimize eden ritim."),
-        ("Kapanış & Yorum Çağrısı", "Son sahne, izleyiciyi doğrudan soruyla yorum yazmaya iten net ve minimalist kapanış kadrajı."),
-    ]
-
-    sentences = [
-        f"{topic} hakkında herkesin bildiğini sandığı bu gerçeğe hazır olun.",
-        "Çünkü perde arkasında dönen asıl denklem tahmin ettiğinizden çok farklı.",
-        f"{channel_name} araştırmalarında ortaya çıkan bu rakamlar tüm sistemi sorgulatıyor.",
-        "Eski yöntemleri takip edenler kaybederken, yeni düzeni çözenler hızla öne geçiyor.",
-        "İşin sırrı, tam olarak bu noktada gizlenen mekanizmada saklı.",
-        "Gördüğünüz bu görsel kanıt sıradan bir tesadüf değil.",
-        "Burada tüm dengeler değişiyor ve gizlenen gerçek apaçık ortaya çıkıyor.",
-        "Doğru stratejiyi anladığınızda oyunun kuralları tamamen sizin lehinize dönüyor.",
-        "İşte bu yüzden en başarılı olanlar tam olarak bu prensiple hareket ediyor.",
-        "Peki siz bu gelişme hakkında ne düşünüyorsunuz? Düşüncelerinizi yorumlarda paylaşın.",
-    ]
+    main_topic, hook_hint = _split_topic_hook(topic)
+    viral_formula = "Alışılmışı Kıran Kanca (0-2s) -> Şok Edici Gerçek -> Mikro Kanıtlar -> Çözüm & Yorum Tetikleyici"
+    pacing_cadence = f"~{round(dur / count, 1)}s/kesim ({count} Sahne, {tone})"
 
     slots: list[dict[str, object]] = []
     cues: list[dict[str, object]] = []
@@ -421,82 +980,148 @@ def _generate_mathematical_storyboard(
 
     cursor = 0.0
     for i in range(count):
-        start_t = round(cursor, 1)
-        end_t = round(min(dur, cursor + step), 1) if i < count - 1 else dur
-        cursor = end_t
-
-        beat_idx = i % len(beats)
-        label, directive = beats[beat_idx]
-        sent = sentences[i % len(sentences)]
+        prev = base_list[i] if preserve else {}
+        start_t, end_safe, full_label, base_directive = _resolve_slot_timing_and_label(
+            i, count, dur, step, cursor, prev, preserve
+        )
+        cursor = end_safe
+        seg_dur = max(0.5, round(end_safe - start_t, 1))
+        role_clean = re.sub(r"^#\d+\s*", "", full_label).strip()
+        sent, directive, prompt = _build_slot_content(
+            i, role_clean, base_directive, seg_dur, main_topic, hook_hint, profile
+        )
         narration_parts.append(sent)
 
-        prompt = (
-            f"Cinematic vertical 9:16 shot, dramatic {niche_subj} illustrating {topic}, "
-            f"moody volumetric lighting, hyperdetailed 8k photography, photorealistic, "
-            f"award-winning commercial cinematography, octane render style --ar 9:16 --v 6.0"
-        )
-
         slots.append({
-            "slot_id": f"slot_{i + 1}",
-            "label": f"#{i + 1} {label}",
-            "media_type": "image" if i % 3 != 1 else "video",
-            "media_path": "",
+            "slot_id": str(prev.get("slot_id") or f"slot_{i + 1}"),
+            "label": full_label,
+            "media_type": str(prev.get("media_type") or ("image" if i % 3 != 1 else "video")),
+            "media_path": str(prev.get("media_path") or ""),
+            "media_type_b": str(prev.get("media_type_b") or "image"),
+            "media_path_b": str(prev.get("media_path_b") or ""),
             "start_sec": start_t,
-            "end_sec": max(round(start_t + 0.5, 1), end_t),
-            "layout": "fullscreen" if i % 2 == 0 else "overlay_center",
+            "end_sec": end_safe,
+            "layout": str(prev.get("layout")) if prev.get("layout") in _VALID_LAYOUTS else "fullscreen",
+            "transition": str(prev.get("transition") or ("zoom", "crossfade", "whip", "cut")[i % 4]),
+            "motionEffect": str(prev.get("motionEffect") or ("zoom_in", "zoom_out", "pulse")[i % 3]),
+            "keepTemplateAudio": bool(prev.get("keepTemplateAudio", True)),
+            "fitMode": str(prev.get("fitMode") or "cover"),
             "prompt": prompt,
             "directive": directive,
             "subtitle": sent,
         })
-
         cues.append({
             "index": i + 1,
             "start_sec": start_t,
-            "end_sec": max(round(start_t + 0.5, 1), end_t),
+            "end_sec": end_safe,
             "text": sent,
         })
 
     full_narration = " ".join(narration_parts)
-    return slots, full_narration, cues, target_audience, viral_formula, pacing_cadence
+    return slots, full_narration, cues, profile.audience, viral_formula, pacing_cadence
+
+
+def _apply_llm_json_items(
+    parsed: list[object],
+    slots: list[dict[str, object]],
+) -> tuple[list[dict[str, object]], str, list[dict[str, object]]]:
+    cues: list[dict[str, object]] = []
+    parts: list[str] = []
+    for i, slot in enumerate(slots):
+        raw_item = parsed[i] if i < len(parsed) else None
+        item: dict[str, object] = raw_item if isinstance(raw_item, dict) else {}
+        sub = str(item.get("subtitle") or slot.get("subtitle") or "").replace("*", "").strip()
+        direc = str(item.get("directive") or slot.get("directive") or "").replace("*", "").strip()
+        prm = str(item.get("prompt") or slot.get("prompt") or "").strip()
+        if prm and "--ar 9:16" not in prm:
+            prm = f"{prm} --ar 9:16 --style raw --v 6.0 --no text, letters"
+        slot["subtitle"] = sub
+        slot["directive"] = direc
+        slot["prompt"] = prm
+        parts.append(sub)
+        cues.append({
+            "index": i + 1,
+            "start_sec": float(str(slot.get("start_sec", 0.0))),
+            "end_sec": float(str(slot.get("end_sec", 1.0))),
+            "text": sub,
+        })
+    return slots, " ".join(parts), cues
+
+
+def _apply_llm_response_to_slots(
+    raw_text: str,
+    slots: list[dict[str, object]],
+    dur: float,
+) -> tuple[list[dict[str, object]], str, list[dict[str, object]]]:
+    cleaned = raw_text.strip()
+    match = re.search(r"\[.*\]", cleaned, re.DOTALL)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, list) and len(parsed) > 0:
+                return _apply_llm_json_items(parsed, slots)
+        except Exception as e:
+            logger.warning("storyboard_json_parse_fallback", error=str(e))
+    plain = cleaned.replace("*", "").strip()
+    cues = _build_template_cues(plain, dur)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", plain) if s.strip()]
+    for i, slot in enumerate(slots):
+        if i < len(sentences):
+            slot["subtitle"] = sentences[i]
+    return slots, plain, cues
 
 
 @router.post("/channels/{channel_id}/templates/{template_id}/analyze")
 async def analyze_channel_template(
     channel_id: str, template_id: str, payload: TemplateAnalyzeRequest, request: Request
 ) -> dict[str, object]:
-    """Şablonun süresine, medya katmanlarına ve kanal nişine göre AI seslendirme + altyazı kurgusu çıkarır."""
+    """Şablonun süresine, medya katmanlarına ve kanal profiline göre AI seslendirme + altyazı kurgusu çıkarır."""
     repo = _repo(request)
     channel = await repo.get_by_id(channel_id)
-    tpl = await repo.get_template(channel_id, template_id)
+    tpl = await _ensure_template(repo, channel_id, template_id, title=payload.topic or "Serbest Kurgu")
     if channel is None or tpl is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kanal veya şablon bulunamadı")
 
+    profile = await _get_or_build_channel_profile(repo, channel, request, force_refresh=False)
     topic = payload.topic.strip() or tpl.title
     slots, narration, cues, target_aud, viral_form, pacing = _generate_mathematical_storyboard(
-        channel_name=channel.name,
-        channel_desc=channel.description,
+        profile=profile,
         topic=topic,
         duration_sec=tpl.duration_sec,
         slot_count=payload.slot_count,
         tone=payload.tone,
+        existing_slots=tpl.slots,
     )
 
+    ai_mode = "fallback"
+    ai_notice = "Yapay zeka anahtarı bağlı değil, kurgu taslak modunda üretildi."
     llm = _resolve_chat_llm(request)
     if llm is not None:
+        scene_specs = [
+            f"({i + 1}, {s.get('label')}, {round(float(str(s.get('end_sec', 1.0))) - float(str(s.get('start_sec', 0.0))), 1)}s, "
+            f"~{max(4, int(round((float(str(s.get('end_sec', 1.0))) - float(str(s.get('start_sec', 0.0)))) * 2.4)))} kelime)"
+            for i, s in enumerate(slots)
+        ]
+        titles_ctx = f"Referans Başlıklar: {', '.join(profile.top_titles[:4])}. " if profile.top_titles else ""
         prompt_req = (
-            f"Kanal: {channel.name} ({channel.description}). Şablon: {tpl.title} ({tpl.duration_sec} sn). "
-            f"Konu: {topic}. Ton: {payload.tone}. "
-            "Yıldız (*) karakteri kullanmadan, 9:16 Reels/Shorts şablonu üzerine ElevenLabs ile doğrudan seslendirilecek "
-            f"{len(slots)} sahneye uygun, vurucu ve net bir seslendirme metni yaz."
+            f"Kanal: {channel.name}. Niş: {profile.niche_label} ({profile.content_style}). "
+            f"Hedef Kitle: {profile.audience}. Ton: {profile.tone or payload.tone}. {titles_ctx}"
+            f"Konu: {topic}. Sahneler: {'; '.join(scene_specs)}. "
+            "Yıldız (*) veya emoji kullanmadan, her sahne için "
+            '{"subtitle": "Türkçe seslendirme cümlesi", "directive": "Türkçe kamera/kurgu direktifi", '
+            '"prompt": "Detailed English 9:16 visual generation prompt ending with --ar 9:16 --style raw --v 6.0 --no text, letters"} '
+            f"formatında {len(slots)} elemanlı bir JSON dizisi ([...]) döndür."
         )
         try:
             res = await llm.generate_text(prompt_req)
-            clean = res.text.replace("*", "").strip()
-            if clean:
-                narration = clean
-                cues = _build_template_cues(narration, tpl.duration_sec)
-        except Exception:
-            pass
+            if res.text.strip():
+                slots, narration, cues = _apply_llm_response_to_slots(res.text, slots, tpl.duration_sec)
+                ai_mode = "llm"
+                ai_notice = "Yapay zeka kurgu motoru ile üretildi."
+        except Exception as e:
+            logger.warning("storyboard_llm_failed", error=str(e), channel_id=channel_id)
+            ai_mode = "llm_failed"
+            ai_notice = "Yapay zeka servisi yanıt veremedi, taslak kurguya dönüldü."
 
     updated = await repo.update_template(
         channel_id,
@@ -512,6 +1137,90 @@ async def analyze_channel_template(
         "target_audience": target_aud,
         "viral_formula": viral_form,
         "pacing_cadence": pacing,
+        "ai_mode": ai_mode,
+        "ai_notice": ai_notice,
+    }
+
+
+@router.post("/channels/{channel_id}/templates/{template_id}/regenerate-slot")
+async def regenerate_template_slot(
+    channel_id: str, template_id: str, payload: SlotRegenerateRequest, request: Request
+) -> dict[str, object]:
+    """Tek bir sahnenin altyazısını, kamera direktifini ve İngilizce 9:16 görsel promptunu yeniler."""
+    repo = _repo(request)
+    channel = await repo.get_by_id(channel_id)
+    tpl = await _ensure_template(repo, channel_id, template_id, title=payload.topic or "Serbest Kurgu")
+    if channel is None or tpl is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kanal veya şablon bulunamadı")
+
+    slots = [dict(s) for s in tpl.slots]
+    if not slots:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Şablonda sahne bulunamadı")
+
+    profile = await _get_or_build_channel_profile(repo, channel, request, force_refresh=False)
+    idx = max(0, min(len(slots) - 1, payload.slot_index))
+    target_slot = slots[idx]
+    topic = payload.topic.strip() or tpl.title
+    main_topic, hook_hint = _split_topic_hook(topic)
+
+    start_t = float(str(target_slot.get("start_sec", 0.0)))
+    end_t = float(str(target_slot.get("end_sec", start_t + 2.5)))
+    seg_dur = max(0.5, round(end_t - start_t, 1))
+    role_clean = re.sub(r"^#\d+\s*", "", str(target_slot.get("label") or f"Sahne {idx + 1}")).strip()
+    _, base_directive = STORY_BEATS[(idx + 3) % len(STORY_BEATS)]
+
+    sub, direc, prm = _build_slot_content(
+        idx + 3, role_clean, base_directive, seg_dur, main_topic, hook_hint, profile, payload.instruction
+    )
+    ai_mode = "fallback"
+    ai_notice = "Yapay zeka anahtarı bağlı değil, sahne taslak modunda yenilendi."
+    llm = _resolve_chat_llm(request)
+    if llm is not None:
+        try:
+            titles_ref = f"Referans: {profile.top_titles[0]}. " if profile.top_titles else ""
+            res = await llm.generate_text(
+                f"Kanal: {channel.name}. Niş: {profile.niche_label} ({profile.content_style}). {titles_ref}"
+                f"Konu: {topic}. Sahne #{idx + 1} ({role_clean}, {seg_dur}s). "
+                f"Kullanıcı revize notu: {payload.instruction or 'Daha vurucu ve özgün yap'}. "
+                "Yıldız (*) veya emoji olmadan tek elemanlı JSON dizisi döndür: "
+                '[{"subtitle": "Türkçe seslendirme", "directive": "Türkçe kamera/kurgu", '
+                '"prompt": "English 9:16 prompt --ar 9:16 --style raw --v 6.0 --no text, letters"}]'
+            )
+            single_slots, _, _ = _apply_llm_response_to_slots(res.text, [dict(target_slot)], seg_dur)
+            sub = str(single_slots[0].get("subtitle") or sub)
+            direc = str(single_slots[0].get("directive") or direc)
+            prm = str(single_slots[0].get("prompt") or prm)
+            ai_mode = "llm"
+            ai_notice = "Sahne yapay zeka ile başarıyla yenilendi."
+        except Exception as e:
+            logger.warning("regenerate_slot_llm_failed", error=str(e), channel_id=channel_id, slot_idx=idx)
+            ai_mode = "llm_failed"
+            ai_notice = "Yapay zeka servisi yanıt veremedi, taslak sahneye dönüldü."
+
+    target_slot["subtitle"] = sub
+    target_slot["directive"] = direc
+    target_slot["prompt"] = prm
+    slots[idx] = target_slot
+
+    cues = [
+        {
+            "index": i + 1,
+            "start_sec": float(str(s.get("start_sec", 0.0))),
+            "end_sec": float(str(s.get("end_sec", 1.0))),
+            "text": str(s.get("subtitle") or ""),
+        }
+        for i, s in enumerate(slots)
+    ]
+    narration = " ".join(str(s.get("subtitle") or "") for s in slots if str(s.get("subtitle") or "").strip())
+    updated = await repo.update_template(
+        channel_id, template_id, slots=slots, narration_script=narration, subtitle_cues=cues
+    )
+    return {
+        "template": (updated or tpl).to_dict(),
+        "slot_index": idx,
+        "slot": target_slot,
+        "ai_mode": ai_mode,
+        "ai_notice": ai_notice,
     }
 
 
@@ -521,7 +1230,7 @@ async def synthesize_template_voice(
 ) -> dict[str, object]:
     """Şablon metnini ElevenLabs ile seslendirir ve ses dosyasını şablona bağlar."""
     repo = _repo(request)
-    tpl = await repo.get_template(channel_id, template_id)
+    tpl = await _ensure_template(repo, channel_id, template_id)
     if tpl is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Şablon bulunamadı")
 
@@ -529,7 +1238,7 @@ async def synthesize_template_voice(
     voice_id = (payload.voice_id or tpl.voice_id or "21m00Tcm4TlvDq8ikWAM").strip()
 
     audio_res = await generate_audio(
-        AudioRequest(script_id=tpl.id, text=narration, voice_id=voice_id),
+        AudioRequest(script_id=tpl.id, text=narration, voice_id=voice_id, subtitle_style=payload.subtitle_style),
         request,
     )
     audio_path = str(audio_res.get("audio_path") or f"cache_audio/{tpl.id}.wav")
@@ -554,13 +1263,66 @@ async def synthesize_template_voice(
     }
 
 
+_FFMPEG_LOG_TAIL_CHARS = 800
+
+
+def _template_slot_clips(slots: list[dict[str, object]], fallback_sec: float) -> list[SlotClip]:
+    """Şablon slotlarını derleyici girdisine çevirir; slot yoksa tüm süreyi kapsayan tek boş klip üretir."""
+    clips = [
+        SlotClip(
+            start_sec=float(str(s.get("start_sec", 0.0))),
+            end_sec=float(str(s.get("end_sec", fallback_sec))),
+            layout=str(s.get("layout")) if s.get("layout") in _VALID_LAYOUTS else "fullscreen",
+            transition=str(s.get("transition") or "crossfade"),
+            motion=str(s.get("motionEffect") or "none"),
+            keep_template_audio=s.get("keepTemplateAudio") is not False,
+            # shortcut: yalnız B dolu (A boş) split slotu medyayı üst yarıya koyar; gerekirse konum korunarak taşınır.
+            media=tuple(p for p in (str(s.get("media_path") or ""), str(s.get("media_path_b") or "")) if p),
+        )
+        for s in slots
+    ]
+    return clips or [SlotClip(0.0, max(fallback_sec, MIN_CLIP_SEC))]
+
+
+async def _run_render_ffmpeg(cmd: list[str], required_inputs: list[str], output_path: str) -> None:
+    """Gerçek FFmpeg render'ı çalıştırır; ön koşul veya çıktı hatasında sahte dosya yazmadan hata fırlatır."""
+    if not shutil.which("ffmpeg"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="FFmpeg bulunamadı. Render için FFmpeg kurulu ve PATH üzerinde olmalıdır.",
+        )
+    missing = [Path(p).name for p in required_inputs if not Path(p).is_file()]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Render için eksik medya dosyası: {', '.join(missing)}",
+        )
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.unlink(missing_ok=True)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0 or not out.is_file() or out.stat().st_size <= 0:
+        logger.warning(
+            "template_render_failed",
+            returncode=proc.returncode,
+            stderr_tail=stderr.decode("utf-8", errors="replace")[-_FFMPEG_LOG_TAIL_CHARS:],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"FFmpeg render başarısız oldu (çıkış kodu {proc.returncode}). Ayrıntılar günlükte.",
+        )
+
+
 @router.post("/channels/{channel_id}/templates/{template_id}/render")
 async def synthesize_and_render_template(
     channel_id: str, template_id: str, payload: TemplateTtsRequest, request: Request
 ) -> dict[str, object]:
     """Şablon metnini ElevenLabs ile seslendirir, .ass altyazıyı üretir ve medya katmanlarıyla Reels/Shorts MP4 derler."""
     repo = _repo(request)
-    tpl = await repo.get_template(channel_id, template_id)
+    tpl = await _ensure_template(repo, channel_id, template_id)
     if tpl is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Şablon bulunamadı")
 
@@ -568,7 +1330,7 @@ async def synthesize_and_render_template(
     voice_id = (payload.voice_id or tpl.voice_id or "21m00Tcm4TlvDq8ikWAM").strip()
 
     audio_res = await generate_audio(
-        AudioRequest(script_id=tpl.id, text=narration, voice_id=voice_id),
+        AudioRequest(script_id=tpl.id, text=narration, voice_id=voice_id, subtitle_style=payload.subtitle_style),
         request,
     )
     audio_path = str(audio_res.get("audio_path") or f"cache_audio/{tpl.id}.wav")
@@ -576,47 +1338,39 @@ async def synthesize_and_render_template(
     dur = float(str(audio_res.get("duration_seconds") or tpl.duration_sec))
     cues = _build_template_cues(narration, dur)
 
-    slot_assets = [str(s.get("media_path") or "") for s in tpl.slots if s.get("media_path")]
-    all_assets = [tpl.base_video_path, *slot_assets] if tpl.base_video_path else slot_assets or ["assets/video/hook.mp4"]
+    clips = _template_slot_clips(tpl.slots, dur)
+    has_slot_media = any(c.media for c in clips)
+    use_base = bool(tpl.base_video_path) and payload.mode == "blueprint"
+    if not has_slot_media and not use_base:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Render için en az bir sahne medyası gerekir (B-Roll modunda referans video kullanılmaz).",
+        )
 
-    spec = TemplateSpec(
-        name=f"Tpl_{tpl.id}",
-        target_duration_sec=min(60, max(15, int(round(dur)))),
-        max_scenes=max(1, len(all_assets)),
-        allowed_tones=["informative", "energetic"],
-        recovery_strategy=RecoveryStrategy.CROP,
-        render_config=RenderConfig(
-            width=1080,
-            height=1920,
-            fps=30,
-            bg_color="#0A0E17",
-            safe_zone=SafeZone(margin_top=120, margin_bottom=240, margin_left=60, margin_right=60),
-        ),
-        slots=[
-            SlotSpec(slot_id=f"s_{i}", expected_type=AssetType.VIDEO, required=True, aspect_ratio="9:16")
-            for i in range(len(all_assets))
-        ],
-    )
     out_rel = f"renders/{tpl.id}_reels.mp4"
     prof = RenderProfile.FINAL if payload.profile.upper() == "FINAL" else RenderProfile.DRAFT
-    cmd = FFmpegCompiler.build_render_command(
-        template=spec,
+    total = max(c.end_sec for c in clips)
+    template_audio = (
+        use_base and payload.original_audio and payload.template_volume > 0
+        and await asyncio.to_thread(has_audio_stream, tpl.base_video_path)
+    )
+    cmd = TimelineCompiler(prof).build(
+        clips,
         audio_path=audio_path,
         ass_path=ass_path,
-        assets=all_assets,
         output_path=out_rel,
-        profile=prof,
-        duration_sec=dur,
+        total_sec=total,
+        mode=payload.mode,
+        base_video=tpl.base_video_path if use_base else "",
+        mix=AudioMixSpec(
+            template_volume=payload.template_volume / 100,
+            voice_volume=payload.voice_volume / 100,
+            duck=payload.auto_ducking,
+            template_available=template_audio,
+        ),
     )
-    Path(out_rel).parent.mkdir(parents=True, exist_ok=True)
-    if shutil.which("ffmpeg") and all(Path(a).is_file() for a in [audio_path, *all_assets]):
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-        )
-        await proc.wait()
-    if not Path(out_rel).is_file() or Path(out_rel).stat().st_size <= 32:
-        _write_valid_mp4_stub(Path(out_rel))
-
+    required = [audio_path, *(c_media for c in clips for c_media in c.media), *([tpl.base_video_path] if use_base else [])]
+    await _run_render_ffmpeg(cmd, required, out_rel)
     updated = await repo.update_template(
         channel_id,
         template_id,

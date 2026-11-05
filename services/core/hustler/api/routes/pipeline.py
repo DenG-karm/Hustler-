@@ -13,7 +13,7 @@ import math
 import os
 from pathlib import Path
 import struct
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 import uuid
 import wave
 import zlib
@@ -64,10 +64,35 @@ class ScriptRequest:
 
 
 @dataclass
+class StudioSubtitleStyle:
+    """Stüdyo SubtitleStyleConfig ile birebir alan adları (font/size/color/yPct/bgMode)."""
+
+    font: Literal["impact", "sans", "serif", "mono", "pop"] = "impact"
+    size: Literal["sm", "md", "lg", "xl"] = "lg"
+    color: Annotated[str, Field(pattern=r"^#[0-9A-Fa-f]{6}$")] = "#FFE600"
+    yPct: Annotated[int, Field(ge=10, le=95)] = 80
+    bgMode: Literal["box", "outline"] = "box"
+
+
+def _resolve_subtitle_style(style: Optional[StudioSubtitleStyle]) -> SubtitleStyle:
+    if style is None:
+        return SubtitleStyle(
+            font_name="Arial",
+            font_size=90,
+            primary_color="&H00FFFFFF&",
+            highlight_color="&H0000FFFF&",
+            alignment=5,
+            margin_v=50,
+        )
+    return SubtitleStyle.from_studio(style.font, style.size, style.color, style.yPct, style.bgMode)
+
+
+@dataclass
 class AudioRequest:
     script_id: NonEmptyStr
     text: NonEmptyStr
     voice_id: NonEmptyStr = "tr-TR-Standard-A"
+    subtitle_style: Optional[StudioSubtitleStyle] = None
 
 
 @dataclass
@@ -444,15 +469,7 @@ async def generate_audio(payload: AudioRequest, request: Request) -> dict[str, o
     cached_file = await audio_cache.get_or_fetch(payload.text, payload.voice_id, _fetch_tts)
 
     # K-503: Kelime hizalamasından gerçek .ass altyazı dosyasını üret ve diske kaydet
-    default_style = SubtitleStyle(
-        font_name="Arial",
-        font_size=90,
-        primary_color="&H00FFFFFF&",
-        highlight_color="&H0000FFFF&",
-        alignment=5,
-        margin_v=50,
-    )
-    ass_content = AssDocument.generate(word_timings, default_style)
+    ass_content = AssDocument.generate(word_timings, _resolve_subtitle_style(payload.subtitle_style))
     ass_dir = Path("cache_audio")
     ass_dir.mkdir(parents=True, exist_ok=True)
     ass_path = ass_dir / f"{payload.script_id}.ass"

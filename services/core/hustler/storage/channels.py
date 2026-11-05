@@ -66,6 +66,7 @@ class Channel:
     description: str
     created_at: float
     metrics: dict[str, int | float] = field(default_factory=_empty_metrics)
+    profile_json: Optional[str] = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -75,6 +76,7 @@ class Channel:
             "description": self.description,
             "created_at": self.created_at,
             "metrics": dict(self.metrics),
+            "profile_json": self.profile_json,
         }
 
 
@@ -130,6 +132,15 @@ class ChannelRepository:
         await self.db.execute_write(
             "CREATE INDEX IF NOT EXISTS idx_channels_created ON channels(created_at DESC);"
         )
+
+        channels_cols = await self._table_columns("channels")
+        if "profile_json" not in channels_cols:
+            try:
+                await self.db.execute_write(
+                    "ALTER TABLE channels ADD COLUMN profile_json TEXT;"
+                )
+            except sqlite3.OperationalError:
+                pass
 
         await self.db.execute_write(
             """
@@ -329,10 +340,12 @@ class ChannelRepository:
 
     async def get_by_id(self, channel_id: str) -> Optional[Channel]:
         """Belirtilen kimliğe sahip kanalı döndürür, yoksa None."""
+        cols = await self._table_columns("channels")
+        select_profile = ", profile_json" if "profile_json" in cols else ", NULL"
         reader = await self.db.get_reader()
         try:
             async with reader.execute(
-                "SELECT id, name, channel_url, description, created_at FROM channels WHERE id = ?;",
+                f"SELECT id, name, channel_url, description, created_at{select_profile} FROM channels WHERE id = ?;",
                 (channel_id,),
             ) as cursor:
                 row = await cursor.fetchone()
@@ -341,6 +354,7 @@ class ChannelRepository:
         if not row:
             return None
         metrics = await self.get_metrics(channel_id)
+        prof_val = str(row[5]) if len(row) > 5 and row[5] is not None else None
         return Channel(
             id=str(row[0]),
             name=str(row[1]),
@@ -348,7 +362,22 @@ class ChannelRepository:
             description=str(row[3]),
             created_at=float(str(row[4])),
             metrics=metrics,
+            profile_json=prof_val,
         )
+
+    async def save_profile(self, channel_id: str, profile_json: str) -> bool:
+        """Kanalın profil JSON verisini kaydeder."""
+        cols = await self._table_columns("channels")
+        if "profile_json" not in cols:
+            try:
+                await self.db.execute_write("ALTER TABLE channels ADD COLUMN profile_json TEXT;")
+            except sqlite3.OperationalError:
+                pass
+        await self.db.execute_write(
+            "UPDATE channels SET profile_json = ? WHERE id = ?;",
+            (profile_json, channel_id),
+        )
+        return True
 
     async def record_research(
         self,

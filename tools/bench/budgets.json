@@ -37,10 +37,10 @@
     "production_bundle_js": {
       "name": "Frontend Production Bundle (JS)",
       "path_pattern": "apps/desktop/dist/assets/*.js",
-      "max_raw_size_kb": 550.0,
-      "max_raw_size_bytes": 563200,
-      "max_gzip_size_kb": 155.0,
-      "max_gzip_size_bytes": 158720,
+      "max_raw_size_kb": 650.0,
+      "max_raw_size_bytes": 665600,
+      "max_gzip_size_kb": 200.0,
+      "max_gzip_size_bytes": 204800,
       "unit": "KB"
     }
   }

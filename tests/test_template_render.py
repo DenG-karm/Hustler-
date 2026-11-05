@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from pathlib import Path
+import asyncio
+import shutil
+
+from fastapi import FastAPI
+import httpx
+import pytest
+import pytest_asyncio
+
+from services.core.hustler.api.routes.channels import router as channels_router
+from services.core.hustler.api.routes.pipeline import router as pipeline_router
+from services.core.hustler.db import Database
+from services.core.hustler.storage.channels import ChannelRepository
+
+TOKEN = "test-token-render"
+pytestmark = pytest.mark.usefixtures("offline_channel_stats")
+
+
+class _FakeFfmpegProc:
+    def __init__(self, output_path: str, returncode: int) -> None:
+        self._output_path = output_path
+        self.returncode = returncode
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        if self.returncode == 0:
+            Path(self._output_path).write_bytes(b"\x00" * 64)
+        return b"", b"fake ffmpeg diagnostics"
+
+
+def _patch_ffmpeg(monkeypatch: pytest.MonkeyPatch, returncode: int, seen: list[list[str]]) -> None:
+    async def fake_exec(*cmd: str, **kwargs: object) -> _FakeFfmpegProc:
+        seen.append(list(cmd))
+        return _FakeFfmpegProc(cmd[-1], returncode)
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "ffmpeg")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+
+@pytest_asyncio.fixture
+async def render_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[tuple[FastAPI, ChannelRepository, Path]]:
+    monkeypatch.chdir(tmp_path)
+    db = Database(tmp_path / "render.db")
+    await db.init()
+    repo = ChannelRepository(db)
+    await repo.init_table()
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = db
+    app.state.channel_repo = repo
+    app.include_router(channels_router, prefix="/api/v1")
+    app.include_router(pipeline_router, prefix="/api/v1")
+    base = tmp_path / "base.mp4"
+    base.write_bytes(b"\x00" * 64)
+    try:
+        yield app, repo, base
+    finally:
+        await db.close()
+
+
+async def _create_template(
+    client: httpx.AsyncClient, repo: ChannelRepository, base: Path, slots: list[dict[str, object]] | None = None
+) -> tuple[str, str]:
+    chan = await repo.create("Render Kanalı", "https://youtube.com/@render", "Teknoloji")
+    res = await client.post(
+        f"/api/v1/channels/{chan.id}/templates",
+        json={
+            "title": "Render Şablonu",
+            "base_video_path": str(base),
+            "duration_sec": 15.0,
+            "slots": slots or [],
+        },
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    assert res.status_code == 201
+    return chan.id, str(res.json()["template"]["id"])
+
+
+def _split_slot(media_a: Path, media_b: Path) -> dict[str, object]:
+    return {
+        "slot_id": "slot_1",
+        "label": "#1 Zıtlık A",
+        "layout": "split_vertical",
+        "media_type": "image",
+        "media_path": str(media_a),
+        "media_type_b": "video",
+        "media_path_b": str(media_b),
+        "start_sec": 0.0,
+        "end_sec": 5.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_render_success_returns_real_output(
+    render_env: tuple[FastAPI, ChannelRepository, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, repo, base = render_env
+    seen: list[list[str]] = []
+    _patch_ffmpeg(monkeypatch, 0, seen)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        chan_id, tpl_id = await _create_template(client, repo, base)
+        res = await client.post(
+            f"/api/v1/channels/{chan_id}/templates/{tpl_id}/render",
+            json={"voice_id": "21m00Tcm4TlvDq8ikWAM", "profile": "DRAFT"},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["rendered_output_path"].endswith("_reels.mp4")
+    assert [cmd[-1] for cmd in seen] == [body["rendered_output_path"]]
+    assert Path(body["rendered_output_path"]).stat().st_size > 0
+
+
+@pytest.mark.asyncio
+async def test_render_ffmpeg_failure_is_reported_without_fake_file(
+    render_env: tuple[FastAPI, ChannelRepository, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, repo, base = render_env
+    _patch_ffmpeg(monkeypatch, 1, [])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        chan_id, tpl_id = await _create_template(client, repo, base)
+        res = await client.post(
+            f"/api/v1/channels/{chan_id}/templates/{tpl_id}/render",
+            json={"voice_id": "21m00Tcm4TlvDq8ikWAM", "profile": "DRAFT"},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert res.status_code == 500
+    assert "FFmpeg render başarısız" in res.json()["detail"]
+    assert not list(Path("renders").glob("*.mp4"))
+
+
+@pytest.mark.asyncio
+async def test_render_without_ffmpeg_returns_503(
+    render_env: tuple[FastAPI, ChannelRepository, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, repo, base = render_env
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        chan_id, tpl_id = await _create_template(client, repo, base)
+        res = await client.post(
+            f"/api/v1/channels/{chan_id}/templates/{tpl_id}/render",
+            json={"voice_id": "21m00Tcm4TlvDq8ikWAM", "profile": "DRAFT"},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert res.status_code == 503
+    assert "FFmpeg bulunamadı" in res.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_split_slot_persists_second_media(
+    render_env: tuple[FastAPI, ChannelRepository, Path]
+) -> None:
+    app, repo, base = render_env
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        chan_id, _ = await _create_template(client, repo, base, [_split_slot(base, base)])
+        res = await client.get(
+            f"/api/v1/channels/{chan_id}/templates", headers={"Authorization": f"Bearer {TOKEN}"}
+        )
+    slot = res.json()["templates"][0]["slots"][0]
+    assert slot["layout"] == "split_vertical"
+    assert slot["media_path_b"] == str(base)
+    assert slot["media_type_b"] == "video"
+
+
+@pytest.mark.asyncio
+async def test_broll_mode_uses_only_slot_media_including_zone_b(
+    render_env: tuple[FastAPI, ChannelRepository, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    app, repo, base = render_env
+    media_a, media_b = tmp_path / "a.png", tmp_path / "b.mp4"
+    media_a.write_bytes(b"\x00" * 64)
+    media_b.write_bytes(b"\x00" * 64)
+    seen: list[list[str]] = []
+    _patch_ffmpeg(monkeypatch, 0, seen)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        chan_id, tpl_id = await _create_template(client, repo, base, [_split_slot(media_a, media_b)])
+        res = await client.post(
+            f"/api/v1/channels/{chan_id}/templates/{tpl_id}/render",
+            json={"voice_id": "21m00Tcm4TlvDq8ikWAM", "profile": "DRAFT", "mode": "broll"},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert res.status_code == 200
+    cmd = seen[0]
+    assert str(media_a) in cmd and str(media_b) in cmd
+    assert str(base) not in cmd
+
+
+@pytest.mark.asyncio
+async def test_broll_mode_without_slot_media_returns_422(
+    render_env: tuple[FastAPI, ChannelRepository, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, repo, base = render_env
+    _patch_ffmpeg(monkeypatch, 0, [])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        chan_id, tpl_id = await _create_template(client, repo, base)
+        res = await client.post(
+            f"/api/v1/channels/{chan_id}/templates/{tpl_id}/render",
+            json={"voice_id": "21m00Tcm4TlvDq8ikWAM", "profile": "DRAFT", "mode": "broll"},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert res.status_code == 422
+    assert "sahne medyası" in res.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_render_writes_ass_with_studio_subtitle_style(
+    render_env: tuple[FastAPI, ChannelRepository, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, repo, base = render_env
+    _patch_ffmpeg(monkeypatch, 0, [])
+    style = {"font": "impact", "size": "xl", "color": "#FFE600", "yPct": 80, "bgMode": "box"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        chan_id, tpl_id = await _create_template(client, repo, base)
+        res = await client.post(
+            f"/api/v1/channels/{chan_id}/templates/{tpl_id}/render",
+            json={"voice_id": "21m00Tcm4TlvDq8ikWAM", "profile": "DRAFT", "subtitle_style": style},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        bad = await client.post(
+            f"/api/v1/channels/{chan_id}/templates/{tpl_id}/render",
+            json={"profile": "DRAFT", "subtitle_style": {**style, "color": "red"}},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert res.status_code == 200
+    ass = Path(res.json()["ass_path"]).read_text(encoding="utf-8")
+    assert "Impact,112,&H0000E6FF&" in ass
+    assert "\\an5\\pos(540,1536)" in ass
+    assert bad.status_code == 422
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg kurulu değil")
+@pytest.mark.asyncio
+async def test_render_endpoint_produces_real_video_with_real_ffmpeg(
+    render_env: tuple[FastAPI, ChannelRepository, Path], tmp_path: Path
+) -> None:
+    import subprocess
+
+    app, repo, base = render_env
+    ffmpeg = str(shutil.which("ffmpeg"))
+    a, c = tmp_path / "a.png", tmp_path / "c.mp4"
+    subprocess.run([ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=red:s=320x568:d=1", "-frames:v", "1", str(a)], capture_output=True, check=True)
+    subprocess.run([ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=s=320x568:d=2:r=30", "-pix_fmt", "yuv420p", str(c)], capture_output=True, check=True)
+    slots: list[dict[str, object]] = [
+        {"slot_id": "s1", "label": "#1 Kanca", "media_type": "image", "media_path": str(a), "start_sec": 0.0, "end_sec": 3.0,
+         "layout": "fullscreen", "motionEffect": "zoom_in", "transition": "cut"},
+        {"slot_id": "s2", "label": "#2 Zıtlık", "media_type": "image", "media_path": str(a), "media_type_b": "video",
+         "media_path_b": str(c), "start_sec": 3.0, "end_sec": 6.0, "layout": "split_vertical", "transition": "whip_left"},
+    ]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        chan_id, tpl_id = await _create_template(client, repo, base, slots)
+        res = await client.post(
+            f"/api/v1/channels/{chan_id}/templates/{tpl_id}/render",
+            json={"voice_id": "21m00Tcm4TlvDq8ikWAM", "profile": "DRAFT", "mode": "broll",
+                  "subtitle_style": {"font": "sans", "size": "md", "color": "#FFFFFF", "yPct": 80, "bgMode": "outline"}},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert res.status_code == 200, res.text
+    out = Path(res.json()["rendered_output_path"])
+    assert out.is_file() and out.stat().st_size > 1000

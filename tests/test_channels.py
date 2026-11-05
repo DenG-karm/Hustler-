@@ -14,6 +14,7 @@ from services.core.hustler.storage.channels import ChannelRepository
 from services.core.hustler.storage.scripts import ScriptRepository
 
 TOKEN = "test-token-channels"
+pytestmark = pytest.mark.usefixtures("offline_channel_stats")
 
 
 @pytest_asyncio.fixture
@@ -493,11 +494,30 @@ async def test_channel_templates_crud_analyze_and_render(
         assert len(analyzed["narration_script"]) > 15
         assert len(analyzed["subtitle_cues"]) == 10
         assert len(analyzed["template"]["slots"]) == 10
-        first_slot = analyzed["template"]["slots"][0]
+        slots_list = analyzed["template"]["slots"]
+        first_slot = slots_list[0]
         assert "prompt" in first_slot and len(str(first_slot["prompt"])) > 20
+        assert "--ar 9:16" in str(first_slot["prompt"])
+        assert len({str(s["prompt"]) for s in slots_list}) > 1
         assert "directive" in first_slot and len(str(first_slot["directive"])) > 10
         assert "target_audience" in analyzed
         assert "viral_formula" in analyzed
+
+        # 3b. Tekil sahne AI yenileme (/regenerate-slot)
+        res_regen = await client.post(
+            f"/api/v1/channels/{chan.id}/templates/{tpl_id}/regenerate-slot",
+            json={
+                "slot_index": 1,
+                "topic": "Yapay Zeka Çipleri",
+                "instruction": "Somut hız verisi ekle",
+            },
+            headers=headers,
+        )
+        assert res_regen.status_code == 200
+        regen_body = res_regen.json()
+        assert regen_body["slot_index"] == 1
+        assert "Somut hız verisi ekle" in str(regen_body["slot"]["subtitle"])
+        assert "--ar 9:16" in str(regen_body["slot"]["prompt"])
 
         # 4. Yalnızca ElevenLabs TTS seslendirme endpoint'i testi (/tts)
         res = await client.post(
@@ -510,28 +530,88 @@ async def test_channel_templates_crud_analyze_and_render(
         assert tts_res["audio_path"].endswith((".wav", ".mp3"))
         assert tts_res["duration_seconds"] > 0
 
-        # 5. ElevenLabs / TTS seslendirme + .ass altyazı + hızlı Reels MP4 derleme
-        res = await client.post(
-            f"/api/v1/channels/{chan.id}/templates/{tpl_id}/render",
-            json={"voice_id": "21m00Tcm4TlvDq8ikWAM", "profile": "DRAFT"},
-            headers=headers,
-        )
-        assert res.status_code == 200
-        rendered = res.json()
-        assert rendered["audio_path"].endswith((".wav", ".mp3"))
-        assert rendered["ass_path"].endswith(".ass")
-        assert rendered["rendered_output_path"].endswith("_reels.mp4")
-        assert rendered["ffmpeg_args_count"] > 5
+        # 5. Render davranışı (başarı, ffmpeg hatası, ffmpeg yok) tests/test_template_render.py'de test edilir
 
-        # 6. Listeleme ve silme
+        # 6. Listeleme, hazır NLE kalıpları (presets), kalıcı medya yükleme ve URL'den şablon klonlama
         res = await client.get(f"/api/v1/channels/{chan.id}/templates", headers=headers)
         assert res.status_code == 200
-        assert len(res.json()["templates"]) == 1
+        list_body = res.json()
+        assert len(list_body["templates"]) == 1
+        assert len(list_body["presets"]) >= 1
+        assert list_body["presets"][0]["id"] == "preset_tech_breakdown"
+
+        res_upload = await client.post(
+            f"/api/v1/channels/{chan.id}/media-upload",
+            json={
+                "filename": "custom clip.mp4",
+                "content_base64": "data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDE=",
+            },
+            headers=headers,
+        )
+        assert res_upload.status_code == 200
+        up_body = res_upload.json()
+        assert up_body["stored_path"].startswith(f"assets/channel_media/{chan.id}/")
+        assert Path(up_body["stored_path"]).is_file()
+
+        res_from_url = await client.post(
+            f"/api/v1/channels/{chan.id}/templates/from-url",
+            json={"url": "https://youtube.com/shorts/dQw4w9WgXcQ", "title": "URL Klon Testi"},
+            headers=headers,
+        )
+        assert res_from_url.status_code == 201
+        url_body = res_from_url.json()
+        assert url_body["template"]["title"] == "URL Klon Testi"
+        assert url_body["extracted_cuts"] >= 2
+        cloned_id = url_body["template"]["id"]
 
         res = await client.delete(f"/api/v1/channels/{chan.id}/templates/{tpl_id}", headers=headers)
         assert res.status_code == 200
+        res = await client.delete(f"/api/v1/channels/{chan.id}/templates/{cloned_id}", headers=headers)
+        assert res.status_code == 200
         res = await client.get(f"/api/v1/channels/{chan.id}/templates", headers=headers)
         assert len(res.json()["templates"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_channel_system_config_routes(
+    temp_db: Database, channel_repo: ChannelRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = temp_db
+    app.state.channel_repo = channel_repo
+    app.include_router(channels_router, prefix="/api/v1")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+
+    saved_updates: dict[str, str] = {}
+
+    def fake_persist(updates: dict[str, str]) -> None:
+        for k, v in updates.items():
+            saved_updates[k] = v
+            monkeypatch.setenv(k, v)
+
+    monkeypatch.setattr("services.core.hustler.api.routes.channels._persist_env_updates", fake_persist)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        res_get = await client.get("/api/v1/channels/system-config", headers=headers)
+        assert res_get.status_code == 200
+        cfg = res_get.json()
+        assert "gemini_configured" in cfg
+        assert "ffmpeg_ready" in cfg
+
+        res_post = await client.post(
+            "/api/v1/channels/system-config",
+            json={"gemini_api_key": "AIzaSyTestKey1234567890X9A"},  # gitleaks:allow
+            headers=headers,
+        )
+        assert res_post.status_code == 200
+        updated_cfg = res_post.json()
+        assert updated_cfg["gemini_configured"] is True
+        assert updated_cfg["gemini_masked"] == "AIza...0X9A"
+        assert saved_updates.get("GEMINI_API_KEY") == "AIzaSyTestKey1234567890X9A"
+
 
 
 

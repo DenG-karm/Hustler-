@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-10-29T17:23:31.870095+00:00",
+  "timestamp": "2026-11-05T15:44:46.361615+00:00",
   "platform": "Windows 11",
   "python_version": "3.12.10",
   "all_passed": true,
@@ -7,97 +7,97 @@
     {
       "name": "Filtergraph AST Derleme Süresi",
       "metric_type": "p95",
-      "measured_ms": 1.13,
+      "measured_ms": 0.224,
       "budget_ms": 15.0,
       "passed": true,
       "unit": "ms",
-      "min_ms": 0.135,
-      "max_ms": 1.195,
-      "p95_ms": 1.13,
+      "min_ms": 0.136,
+      "max_ms": 0.224,
+      "p95_ms": 0.224,
       "details": {
-        "avg_ms": 0.308
+        "avg_ms": 0.149
       }
     },
     {
       "name": "SQLite Tek-Yazıcı Kuyruğu (Yazma)",
       "metric_type": "avg",
-      "measured_ms": 0.28,
+      "measured_ms": 0.342,
       "budget_ms": 5.0,
       "passed": true,
       "unit": "ms",
-      "min_ms": 0.13,
-      "max_ms": 0.959,
-      "p95_ms": 0.622,
+      "min_ms": 0.235,
+      "max_ms": 0.647,
+      "p95_ms": 0.581,
       "details": {}
     },
     {
       "name": "SQLite Okuma Gecikmesi (Okuma)",
       "metric_type": "avg",
-      "measured_ms": 0.184,
+      "measured_ms": 0.371,
       "budget_ms": 2.0,
       "passed": true,
       "unit": "ms",
-      "min_ms": 0.137,
-      "max_ms": 0.515,
-      "p95_ms": 0.339,
+      "min_ms": 0.191,
+      "max_ms": 1.372,
+      "p95_ms": 1.194,
       "details": {}
     },
     {
       "name": "Pydantic Kontrat Doğrulama Hızı",
       "metric_type": "avg",
-      "measured_ms": 0.072,
+      "measured_ms": 0.055,
       "budget_ms": 5.0,
       "passed": true,
       "unit": "ms",
-      "min_ms": 0.05,
-      "max_ms": 0.329,
-      "p95_ms": 0.137,
+      "min_ms": 0.052,
+      "max_ms": 0.058,
+      "p95_ms": 0.058,
       "details": {
-        "p95_ms": 0.137
+        "p95_ms": 0.058
       }
     },
     {
       "name": "Doctor & Redactor Hızı (1 MB)",
       "metric_type": "avg",
-      "measured_ms": 23.697,
+      "measured_ms": 35.285,
       "budget_ms": 50.0,
       "passed": true,
       "unit": "ms",
-      "min_ms": 22.668,
-      "max_ms": 29.188,
-      "p95_ms": 29.188,
+      "min_ms": 29.167,
+      "max_ms": 47.898,
+      "p95_ms": 47.898,
       "details": {
-        "p95_ms": 29.188
+        "p95_ms": 47.898
       }
     },
     {
       "name": "Frontend JS Bundle (Ham / Uncompressed)",
       "metric_type": "size",
-      "measured_ms": 547.46,
-      "budget_ms": 550.0,
+      "measured_ms": 590.48,
+      "budget_ms": 650.0,
       "passed": true,
       "unit": "KB",
       "min_ms": 0.0,
       "max_ms": 0.0,
       "p95_ms": 0.0,
       "details": {
-        "bytes": 560604.0,
+        "bytes": 604651.0,
         "file_count": 1.0
       }
     },
     {
       "name": "Frontend JS Bundle (Gzip)",
       "metric_type": "size",
-      "measured_ms": 152.07,
-      "budget_ms": 155.0,
+      "measured_ms": 162.97,
+      "budget_ms": 200.0,
       "passed": true,
       "unit": "KB",
       "min_ms": 0.0,
       "max_ms": 0.0,
       "p95_ms": 0.0,
       "details": {
-        "bytes": 155723.0,
-        "compression_ratio": 3.6,
+        "bytes": 166881.0,
+        "compression_ratio": 3.62,
         "file_count": 1.0
       }
     }

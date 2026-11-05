@@ -51,6 +51,19 @@ async def llm_factory(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[LLMFacto
 
 
 @pytest.fixture
+def offline_channel_stats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kanal rotalarının yt-dlp/YouTube ağ çağrısını kapatır; test içinde kendi sahtesini koyan testler bunu ezer.
+
+    Autouse değildir: channels modülünü (pandas, yt-dlp...) import eder ve zamanlama testlerini yavaşlatır.
+    """
+
+    async def empty_stats(url: str, force_refresh: bool = False) -> dict[str, object]:
+        return {}
+
+    monkeypatch.setattr("services.core.hustler.api.routes.channels.fetch_channel_live_stats", empty_stats)
+
+
+@pytest.fixture
 def fast_retry(monkeypatch: pytest.MonkeyPatch) -> Callable[[object], None]:
     """tenacity bekleme sürelerini atlar; deneme sayısı davranışı aynı kalır."""
 

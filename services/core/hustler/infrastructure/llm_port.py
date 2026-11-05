@@ -146,18 +146,24 @@ class LLMPort:
         """
         # 1. Ön Kesici (Pre-flight check)
         self.ledger.check_budget()
-        
+
         # 2. Ağ İsteği (Retry mekanizmalı) ve Groq Fallback
-        try:
-            response = await self._execute_network_request(prompt)
-        except Exception as gemini_err:
-            groq_key = os.environ.get("GROQ_API_KEY")
-            if not groq_key:
-                raise  # Fallback yoksa orijinal hatayı fırlat
-                
-            logger.warning("gemini_failed_fallback_to_groq", error=str(gemini_err), msg="Gemini başarısız oldu, Groq (Llama 3) yedeğine geçiliyor.")
+        groq_key = os.environ.get("GROQ_API_KEY")
+        if not self.api_key and groq_key:
             response = await self._execute_groq_fallback(prompt, groq_key)
-        
+        else:
+            try:
+                response = await self._execute_network_request(prompt)
+            except Exception as gemini_err:
+                if not groq_key:
+                    raise
+                logger.warning(
+                    "gemini_failed_fallback_to_groq",
+                    error=str(gemini_err),
+                    msg="Gemini başarısız oldu, Groq yedeğine geçiliyor.",
+                )
+                response = await self._execute_groq_fallback(prompt, groq_key)
+
         # 3. Maliyet Defterine İşle
         self.ledger.add_usage(response.total_tokens)
         
