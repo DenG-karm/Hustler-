@@ -44,19 +44,39 @@ from services.core.hustler.infrastructure.llm_port import LLMPort
 log = structlog.get_logger()
 
 
+def resolve_data_dir() -> Path:
+    raw = os.environ.get("HUSTLER_DATA_DIR", "").strip()
+    if raw:
+        target = Path(raw).resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    if Path.cwd().name == "src-tauri":
+        return Path(__file__).resolve().parents[3]
+    return Path.cwd().resolve()
+
+
+def _resolve_env_file() -> Path | None:
+    data_env = resolve_data_dir() / ".env"
+    if data_env.is_file():
+        return data_env
+    repo_env = Path(__file__).resolve().parents[3] / ".env"
+    if repo_env.is_file():
+        return repo_env
+    return None
+
+
 def _load_dotenv_if_needed() -> None:
-    """Üretim/sidecar çalışmasında kök .env dosyasındaki API anahtarlarını yükler."""
+    """Üretim/sidecar çalışmasında kök veya veri dizinindeki .env dosyasındaki API anahtarlarını yükler."""
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return
-    repo_env = Path(__file__).resolve().parents[3] / ".env"
-    if not repo_env.is_file():
+    env_file = _resolve_env_file()
+    if env_file is None:
         return
-    for raw_line in repo_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
 def _init_llm_port(app: FastAPI) -> None:
@@ -108,16 +128,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.session_token = SESSION_TOKEN
     app.state.event_broker = EventBroker()
     app.state.running_jobs = {}
+    app.state.cpu_budget = asyncio.Semaphore(1)
     
-    # M2 Veri Katmanı Başlatma (Tauri src-tauri altından başlatıldığında kök dizine sabitle)
-    env_db_path = os.environ.get("HUSTLER_DB_PATH")
-    cwd = Path.cwd()
+    # M2 Veri Katmanı Başlatma (HUSTLER_DB_PATH veya resolve_data_dir() kullanımı)
+    env_db_path = os.environ.get("HUSTLER_DB_PATH", "").strip()
     if env_db_path:
         db_path = Path(env_db_path).resolve()
-    elif cwd.name == "src-tauri":
-        db_path = Path(__file__).resolve().parents[3] / "hustler_core.db"
     else:
-        db_path = (cwd / "hustler_core.db").resolve()
+        db_path = resolve_data_dir() / "hustler_core.db"
     db = Database(db_path)
     await db.init()
     

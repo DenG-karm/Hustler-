@@ -101,7 +101,15 @@ class _Plan:
 
 
 def escape_ass_path(path: str) -> str:
-    return path.replace("\\", "/").replace(":", "\\:")
+    if "\x00" in path or "\r" in path or "\n" in path:
+        raise ValueError("Geçersiz altyazı dosya yolu")
+    escaped = path.replace("\\", "/")
+    escaped = escaped.replace(":", r"\:")
+    escaped = escaped.replace("'", r"\'")
+    escaped = escaped.replace(";", r"\;")
+    escaped = escaped.replace(",", r"\,")
+    escaped = escaped.replace("[", r"\[")
+    return escaped.replace("]", r"\]")
 
 
 def has_audio_stream(path: str) -> bool:

@@ -7,11 +7,13 @@ Tüm rotalar Bearer token korumalıdır (verify_token) ve Pydantic v2 sözleşme
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import asdict, dataclass, field
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import struct
 from typing import Annotated, Literal, Optional
 import uuid
@@ -35,13 +37,28 @@ from services.core.hustler.domain.models.template import (
 from services.core.hustler.generators.ffmpeg_compiler import FFmpegCompiler
 from services.core.hustler.generators.script_generator import ScriptGenerator
 from services.core.hustler.generators.subtitle_generator import AssDocument, SubtitleStyle
+from services.core.hustler.generators.timeline_compiler import SlotClip, TimelineCompiler
 from services.core.hustler.generators.visual_prompts import VisualPromptCompiler
 from services.core.hustler.infrastructure.audio_cache import AudioCache
 from services.core.hustler.infrastructure.event_broker import EventBroker
 from services.core.hustler.infrastructure.llm_port import LLMPort, LLMResponse
+from services.core.hustler.infrastructure.timestamp_normalizer import WordTiming
 from services.core.hustler.infrastructure.tts_port import ElevenLabsAdapter, TTSPort
 from services.core.hustler.infrastructure.word_alignment import alignment_to_word_timings
-from services.core.hustler.storage.jobs import JobRepository, JobStatus
+from services.core.hustler.render.ffmpeg_runner import (
+    FFmpegRunner,
+    RenderComplete,
+    RenderFailed,
+    RenderProgress,
+    RenderStalled,
+    RenderTimeout,
+)
+from services.core.hustler.storage.jobs import (
+    TERMINAL_STATUSES,
+    JobRepository,
+    JobStateError,
+    JobStatus,
+)
 from services.core.hustler.storage.scripts import ScriptRepository
 from services.core.hustler.storage.sessions import ProjectSessionRepository
 from services.core.hustler.validation.claims import ClaimMarker, ScriptStatusDecider
@@ -418,6 +435,33 @@ async def save_script(payload: SaveScriptRequest, request: Request) -> dict[str,
     )
 
 
+def _get_cpu_budget(request: Optional[Request]) -> asyncio.Semaphore:
+    if request is None:
+        return asyncio.Semaphore(1)
+    budget = getattr(request.app.state, "cpu_budget", None)
+    if isinstance(budget, asyncio.Semaphore):
+        return budget
+    new_budget = asyncio.Semaphore(1)
+    request.app.state.cpu_budget = new_budget
+    return new_budget
+
+
+def _write_pcm_wav(path: Path, duration_sec: float) -> None:
+    """22050 Hz 16-bit mono sinüs PCM WAV dosyası üretir."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sample_rate = 22050
+    n_samples = max(1, int(sample_rate * max(0.5, min(duration_sec, 5.0))))
+    frames = bytearray()
+    for i in range(n_samples):
+        sample = int(8000.0 * math.sin(2.0 * math.pi * 440.0 * (i / sample_rate)))
+        frames.extend(struct.pack("<h", sample))
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(frames))
+
+
 @router.post("/audio")
 async def generate_audio(payload: AudioRequest, request: Request) -> dict[str, object]:
     """
@@ -454,17 +498,7 @@ async def generate_audio(payload: AudioRequest, request: Request) -> dict[str, o
                 logger.warning("Harici TTS zamanlamalı çağrı başarısız, yerel PCM WAV sentezleniyor", error=str(exc))
 
         if not p.is_file() or p.stat().st_size <= 44:
-            sample_rate = 22050
-            n_samples = int(sample_rate * min(aligned_duration, 5.0))
-            frames = bytearray()
-            for i in range(n_samples):
-                sample = int(8000.0 * math.sin(2.0 * math.pi * 440.0 * (i / sample_rate)))
-                frames.extend(struct.pack("<h", sample))
-            with wave.open(str(p), "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(sample_rate)
-                wf.writeframes(bytes(frames))
+            _write_pcm_wav(p, aligned_duration)
 
     cached_file = await audio_cache.get_or_fetch(payload.text, payload.voice_id, _fetch_tts)
 
@@ -472,6 +506,9 @@ async def generate_audio(payload: AudioRequest, request: Request) -> dict[str, o
     ass_content = AssDocument.generate(word_timings, _resolve_subtitle_style(payload.subtitle_style))
     ass_dir = Path("cache_audio")
     ass_dir.mkdir(parents=True, exist_ok=True)
+    script_wav = ass_dir / f"{payload.script_id}.wav"
+    if Path(cached_file).resolve() != script_wav.resolve():
+        shutil.copyfile(cached_file, script_wav)
     ass_path = ass_dir / f"{payload.script_id}.ass"
     ass_path.write_text(ass_content, encoding="utf-8")
 
@@ -529,17 +566,126 @@ async def prepare_assets(payload: AssetsRequest) -> dict[str, object]:
     }
 
 
+def _ensure_pipeline_wav_and_ass(script_id: str, duration_sec: float) -> tuple[str, str]:
+    cache_dir = Path("cache_audio")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    wav_path = cache_dir / f"{script_id}.wav"
+    if not wav_path.is_file() or wav_path.stat().st_size <= 44:
+        _write_pcm_wav(wav_path, duration_sec)
+    ass_path = cache_dir / f"{script_id}.ass"
+    if not ass_path.is_file():
+        ass_content = AssDocument.generate(
+            [WordTiming(word="Hustler", start_ms=0, end_ms=800)],
+            _resolve_subtitle_style(None),
+        )
+        ass_path.write_text(ass_content, encoding="utf-8")
+    return (str(wav_path), str(ass_path))
+
+
+def _build_pipeline_clips(total_sec: float) -> list[SlotClip]:
+    img1 = Path("assets/img/scene1.png")
+    img2 = Path("assets/img/scene2.png")
+    _write_valid_png(img1)
+    _write_valid_png(img2)
+    half = round(total_sec / 2.0, 2)
+    return [
+        SlotClip(0.0, half, media=(str(img1),), motion="zoom_in"),
+        SlotClip(half, total_sec, transition="crossfade", media=(str(img2),)),
+    ]
+
+
+async def _emit_encode_event(
+    evt: object,
+    repo: JobRepository | None,
+    broker: EventBroker | None,
+    job_id: str,
+    profile_label: str,
+    encoder: str,
+) -> None:
+    if isinstance(evt, RenderComplete):
+        logger.debug("timeline_encode_complete", output_path=evt.output_path)
+        return
+    if not (repo and job_id and isinstance(evt, RenderProgress)):
+        return
+    pct = min(99, max(10, int(round(evt.progress))))
+    step_name = f"Kareler işleniyor ({encoder}): %{pct}"
+    with contextlib.suppress(JobStateError):
+        await repo.update(job_id, JobStatus.RENDERING, progress_pct=pct, current_step=step_name)
+    if broker:
+        broker.broadcast("job_progress", {
+            "job_id": job_id,
+            "profile": profile_label,
+            "status": JobStatus.RENDERING.value,
+            "progress": pct,
+            "step": step_name,
+            "encoder": encoder,
+            "output_path": None,
+        })
+
+
+async def _run_timeline_encode(
+    prof: RenderProfile,
+    clips: list[SlotClip],
+    wav_path: str,
+    ass_path: str,
+    out_path: str,
+    total_sec: float,
+    encoder: str,
+    cpu_budget: asyncio.Semaphore,
+    repo: JobRepository | None = None,
+    broker: EventBroker | None = None,
+    job_id: str = "",
+    profile_label: str = "DRAFT",
+) -> None:
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    eff_enc = encoder if (prof == RenderProfile.FINAL and encoder in ("h264_nvenc", "h264_amf", "libx264")) else None
+    cmd = TimelineCompiler(prof, encoder=eff_enc).build(clips, wav_path, ass_path, out_path, total_sec, mode="broll")
+    runner = FFmpegRunner(cpu_budget=cpu_budget, target_duration_sec=total_sec)
+    async for evt in runner.run(cmd, out_path):
+        await _emit_encode_event(evt, repo, broker, job_id, profile_label, encoder)
+
+
+async def _encode_with_gpu_fallback(
+    prof: RenderProfile,
+    clips: list[SlotClip],
+    wav_path: str,
+    ass_path: str,
+    out_path: str,
+    total_sec: float,
+    encoder: str,
+    cpu_budget: asyncio.Semaphore,
+    repo: JobRepository | None = None,
+    broker: EventBroker | None = None,
+    job_id: str = "",
+    profile_label: str = "DRAFT",
+) -> str:
+    try:
+        await _run_timeline_encode(
+            prof, clips, wav_path, ass_path, out_path, total_sec,
+            encoder, cpu_budget, repo, broker, job_id, profile_label,
+        )
+        return encoder
+    except RenderFailed as err:
+        if encoder == "libx264" or isinstance(err, (RenderTimeout, RenderStalled)):
+            raise
+        logger.warning("gpu_encoder_fallback_to_libx264", failed_encoder=encoder, error=str(err))
+        await _run_timeline_encode(
+            prof, clips, wav_path, ass_path, out_path, total_sec,
+            "libx264", cpu_budget, repo, broker, job_id, profile_label,
+        )
+        return "libx264"
+
+
 @router.post("/preview")
-async def generate_preview(payload: PreviewRequest) -> dict[str, object]:
+async def generate_preview(payload: PreviewRequest, request: Request) -> dict[str, object]:
     """
-    FFmpegCompiler (RenderProfile.DRAFT) ve GraphValidator üzerinden taslak önizleme
-    komut ağacını derler ve önizleme MP4 dosyasını hazırlar.
+    FFmpegCompiler (RenderProfile.DRAFT) ve TimelineCompiler üzerinden taslak önizleme
+    komut ağacını derler ve oynatılabilir H.264 önizleme MP4 dosyasını hazırlar.
     """
     logger.info("Pipeline: Önizleme oluşturuluyor", script_id=payload.script_id)
     template = _default_pipeline_template()
     preview_rel = f"assets/previews/{payload.script_id}_preview.mp4"
     preview_path = Path(preview_rel)
-    _write_valid_mp4_stub(preview_path)
 
     cmd = FFmpegCompiler.build_render_command(
         template=template,
@@ -550,6 +696,22 @@ async def generate_preview(payload: PreviewRequest) -> dict[str, object]:
         profile=RenderProfile.DRAFT,
         duration_sec=5.0,
     )
+
+    if shutil.which("ffmpeg"):
+        wav_path, ass_path = _ensure_pipeline_wav_and_ass(payload.script_id, 3.0)
+        clips = _build_pipeline_clips(3.0)
+        await _run_timeline_encode(
+            RenderProfile.DRAFT,
+            clips,
+            wav_path,
+            ass_path,
+            preview_rel,
+            total_sec=3.0,
+            encoder="libx264",
+            cpu_budget=_get_cpu_budget(request),
+        )
+    else:
+        _write_valid_mp4_stub(preview_path)
 
     return {
         "script_id": payload.script_id,
@@ -586,42 +748,54 @@ async def _execute_render_steps(
     profile: str,
     out_path: str,
     encoder: str = "libx264",
+    script_id: str = "default",
+    cpu_budget: Optional[asyncio.Semaphore] = None,
 ) -> None:
     """
-    FFmpegCompiler + GraphValidator ile render komut grafını derler,
-    adımları ilerleterek veritabanı ve SSE olay kuyruğunu günceller.
+    TimelineCompiler + FFmpegRunner ile render komut grafını derleyip yürütür,
+    veritabanı ve SSE olay kuyruğunu günceller.
     """
-    template = _default_pipeline_template()
     render_prof = RenderProfile.FINAL if profile.upper() == "FINAL" else RenderProfile.DRAFT
-    FFmpegCompiler.build_render_command(
-        template=template,
-        audio_path="cache_audio/render_tts.wav",
-        ass_path="cache_audio/render_subs.ass",
-        assets=["assets/video/hook.mp4", "assets/img/scene1.png"],
-        output_path=out_path,
-        encoder=encoder if encoder in ("h264_nvenc", "h264_amf", "libx264") else None,
-        profile=render_prof,
-    )
+    budget = cpu_budget or asyncio.Semaphore(1)
+    used_enc = encoder
+    if shutil.which("ffmpeg"):
+        total_sec = 4.0
+        wav_path, ass_path = _ensure_pipeline_wav_and_ass(script_id, total_sec)
+        clips = _build_pipeline_clips(total_sec)
+        used_enc = await _encode_with_gpu_fallback(
+            render_prof,
+            clips,
+            wav_path,
+            ass_path,
+            out_path,
+            total_sec,
+            encoder,
+            budget,
+            repo,
+            broker,
+            job_id,
+            profile,
+        )
+    else:
+        _write_valid_mp4_stub(Path(out_path))
 
-    for p in (20, 45, 70, 90, 100):
-        await asyncio.sleep(0.3)
-        if p == 100:
-            _write_valid_mp4_stub(Path(out_path))
-        step_name = "Tamamlandı" if p == 100 else f"Kareler işleniyor ({encoder}): %{p}"
-        st = JobStatus.COMPLETED if p == 100 else JobStatus.RENDERING
-        final_out = out_path if p == 100 else None
-
-        await repo.update(job_id, st, progress_pct=p, current_step=step_name, output_path=final_out)
+    with contextlib.suppress(JobStateError):
+        await repo.update(
+            job_id,
+            JobStatus.COMPLETED,
+            progress_pct=100,
+            current_step="Tamamlandı",
+            output_path=out_path,
+        )
         if broker:
-            evt_type = "job_completed" if p == 100 else "job_progress"
-            broker.broadcast(evt_type, {
+            broker.broadcast("job_completed", {
                 "job_id": job_id,
                 "profile": profile,
-                "status": st.value,
-                "progress": p,
-                "step": step_name,
-                "encoder": encoder,
-                "output_path": final_out,
+                "status": JobStatus.COMPLETED.value,
+                "progress": 100,
+                "step": "Tamamlandı",
+                "encoder": used_enc,
+                "output_path": out_path,
             })
 
 
@@ -632,18 +806,48 @@ async def _handle_render_cancellation(
 ) -> None:
     """İptal edilen render işinin durumunu günceller ve olay yayınlar."""
     logger.info("render_runner_cancelled", job_id=job_id)
-    await repo.update(
-        job_id,
-        JobStatus.CANCELLED,
-        current_step="İptal edildi",
-        error_message="Kullanıcı tarafından durduruldu",
-    )
-    if broker:
-        broker.broadcast("job_cancelled", {
-            "job_id": job_id,
-            "status": "CANCELLED",
-            "message": "Render işlemi kullanıcı tarafından iptal edildi",
-        })
+    current = await repo.get(job_id)
+    if current is None or current.status in TERMINAL_STATUSES:
+        return
+    with contextlib.suppress(JobStateError):
+        await repo.update(
+            job_id,
+            JobStatus.CANCELLED,
+            current_step="İptal edildi",
+            error_message="Kullanıcı tarafından durduruldu",
+        )
+        if broker:
+            broker.broadcast("job_cancelled", {
+                "job_id": job_id,
+                "status": "CANCELLED",
+                "message": "Render işlemi kullanıcı tarafından iptal edildi",
+            })
+
+
+async def _handle_render_failure(
+    job_id: str,
+    repo: JobRepository,
+    broker: EventBroker | None,
+    exc: Exception,
+) -> None:
+    """Başarısız olan render işinin durumunu günceller ve hata olayı yayınlar."""
+    logger.error("render_runner_failed", job_id=job_id, error=str(exc))
+    current = await repo.get(job_id)
+    if current is None or current.status in TERMINAL_STATUSES:
+        return
+    with contextlib.suppress(JobStateError):
+        await repo.update(
+            job_id,
+            JobStatus.FAILED,
+            current_step="Hata",
+            error_message=str(exc),
+        )
+        if broker:
+            broker.broadcast("job_failed", {
+                "job_id": job_id,
+                "status": "FAILED",
+                "error": str(exc),
+            })
 
 
 @router.post("/render")
@@ -672,17 +876,25 @@ async def trigger_render(payload: RenderRequest, request: Request) -> dict[str, 
         })
 
     out_path = f"renders/{job_id}_{payload.profile.lower()}.mp4"
+    cpu_budget = _get_cpu_budget(request)
+    running_jobs = getattr(request.app.state, "running_jobs", None)
 
     async def _render_runner() -> None:
         try:
-            await _execute_render_steps(job_id, repo, broker, payload.profile, out_path, encoder)
+            await _execute_render_steps(
+                job_id, repo, broker, payload.profile, out_path, encoder, payload.script_id, cpu_budget
+            )
         except asyncio.CancelledError:
             await _handle_render_cancellation(job_id, repo, broker)
             raise
+        except RenderFailed as exc:
+            await _handle_render_failure(job_id, repo, broker, exc)
+        finally:
+            if isinstance(running_jobs, dict):
+                running_jobs.pop(job_id, None)
 
     task = asyncio.create_task(_render_runner())
-    running_jobs = getattr(request.app.state, "running_jobs", None)
-    if running_jobs is not None:
+    if isinstance(running_jobs, dict):
         running_jobs[job_id] = task
 
     return {

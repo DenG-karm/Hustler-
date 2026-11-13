@@ -53,6 +53,8 @@ const config: Config = {
           DEFAULT: 'var(--color-warning)',
         },
         ring: 'var(--color-focus-ring)',
+        navy: { DEFAULT: '#0A192F', hover: '#0F2544', soft: '#1E3A5F' },
+        obsidian: '#07090E',
       },
       spacing: {
         xs: 'var(--spacing-xs)',

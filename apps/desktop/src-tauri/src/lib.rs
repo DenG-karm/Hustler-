@@ -34,35 +34,65 @@ pub struct SidecarState {
 // İzin listesi — K-010 ve K-702 Akış Rotaları
 // ---------------------------------------------------------------------------
 fn is_route_allowed(route: &str) -> bool {
+    let trimmed = route.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+    {
+        return false;
+    }
+
+    let clean = trimmed.split('?').next().unwrap_or("");
+    if clean.is_empty() || !clean.starts_with('/') {
+        return false;
+    }
+
     let exact_matches = [
         "/health",
         "/events",
         "/api/v1/system/shutdown",
-        "/api/v1/discovery/run",
+    ];
+    if exact_matches.contains(&clean) {
+        return true;
+    }
+
+    let allowed_prefixes = [
+        "/api/v1/discovery",
+        "/api/v1/script",
+        "/api/v1/audio",
+        "/api/v1/render",
+        "/api/v1/pipeline",
+        "/api/v1/assistant",
         "/api/v1/jobs",
         "/api/v1/channels",
-        "/api/v1/pipeline/script",
-        "/api/v1/pipeline/script/save",
-        "/api/v1/pipeline/audio",
-        "/api/v1/pipeline/assets",
-        "/api/v1/pipeline/preview",
-        "/api/v1/pipeline/render",
-        "/api/v1/pipeline/session/active",
-        "/api/v1/pipeline/session/save",
-        "/api/v1/pipeline/chat",
-        "/api/v1/assistant/chat",
-        "/api/v1/diagnostics/export",
+        "/api/v1/diagnostics",
+        "/api/v1/session",
     ];
-    if exact_matches.contains(&route) {
-        return true;
+
+    for prefix in allowed_prefixes {
+        if clean == prefix || clean.starts_with(&format!("{prefix}/")) {
+            return true;
+        }
     }
-    if route.starts_with("/api/v1/jobs/")
-        || route.starts_with("/api/v1/channels/")
-        || route.starts_with("/api/v1/diagnostics/export")
-    {
-        return true;
-    }
+
     false
+}
+
+fn resolve_route_timeout_secs(route: &str) -> u64 {
+    let clean = route.trim().split('?').next().unwrap_or("");
+    if clean.ends_with("/templates/from-url")
+        || clean.ends_with("/tts")
+        || clean.ends_with("/render")
+        || clean.ends_with("/render-job")
+        || clean == "/api/v1/pipeline/audio"
+        || clean == "/api/v1/audio"
+        || clean == "/api/v1/pipeline/preview"
+        || clean == "/api/v1/diagnostics/export"
+    {
+        return 180;
+    }
+    30
 }
 
 // ---------------------------------------------------------------------------
@@ -103,7 +133,7 @@ pub mod ipc {
             m => return Err(format!("Unsupported method: {m}")),
         }
         .header("Authorization", format!("Bearer {}", state.token))
-        .timeout(Duration::from_secs(30));
+        .timeout(Duration::from_secs(resolve_route_timeout_secs(route)));
 
         if let Some(ref b) = body {
             builder = builder.json(b);
@@ -327,6 +357,8 @@ fn attach_job_object(pid: u32) -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 const TOKEN_ENV_VAR: &str = "HUSTLER_SESSION_TOKEN";
 const PORT_ENV_VAR: &str = "HUSTLER_PORT";
+const DATA_DIR_ENV_VAR: &str = "HUSTLER_DATA_DIR";
+const DB_PATH_ENV_VAR: &str = "HUSTLER_DB_PATH";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn generate_token() -> anyhow::Result<String> {
@@ -435,14 +467,34 @@ fn resolve_sidecar_binary() -> Option<std::path::PathBuf> {
         .find(|candidate| candidate.exists())
 }
 
-fn spawn_sidecar() -> anyhow::Result<(Child, u16, String)> {
+fn resolve_runtime_data_dir(app: &tauri::AppHandle) -> anyhow::Result<std::path::PathBuf> {
+    if resolve_sidecar_binary().is_some() {
+        let dir = app
+            .path()
+            .app_local_data_dir()
+            .context("Yerel uygulama veri dizini alınamadı")?;
+        std::fs::create_dir_all(&dir).context("Uygulama veri dizini oluşturulamadı")?;
+        Ok(dir)
+    } else {
+        let mut repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        repo_root.pop(); // src-tauri -> desktop
+        repo_root.pop(); // desktop -> apps
+        repo_root.pop(); // apps -> Hustler
+        Ok(repo_root)
+    }
+}
+
+fn spawn_sidecar(data_dir: &std::path::Path) -> anyhow::Result<(Child, u16, String)> {
     let port = reserve_free_port()?;
     let token = generate_token()?;
 
     let mut child = if let Some(binary_path) = resolve_sidecar_binary() {
         log::info!("Sidecar yürütülebilir dosyadan başlatılıyor: {:?}", binary_path);
         let mut cmd = Command::new(binary_path);
-        cmd.env(TOKEN_ENV_VAR, &token)
+        cmd.current_dir(data_dir)
+            .env(DATA_DIR_ENV_VAR, data_dir.as_os_str())
+            .env(DB_PATH_ENV_VAR, data_dir.join("hustler_core.db").as_os_str())
+            .env(TOKEN_ENV_VAR, &token)
             .env(PORT_ENV_VAR, port.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -457,14 +509,11 @@ fn spawn_sidecar() -> anyhow::Result<(Child, u16, String)> {
         cmd.spawn().context("Derlenmiş Python sidecar binary'si başlatılamadı")?
     } else {
         log::info!("Sidecar geliştirme modunda 'uv' üzerinden başlatılıyor");
-        let mut repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        repo_root.pop(); // src-tauri -> desktop
-        repo_root.pop(); // desktop -> apps
-        repo_root.pop(); // apps -> Hustler
-
         let mut cmd = Command::new("uv");
         cmd.args(["run", "python", "-m", "services.core.hustler.main"])
-            .current_dir(&repo_root)
+            .current_dir(data_dir)
+            .env(DATA_DIR_ENV_VAR, data_dir.as_os_str())
+            .env(DB_PATH_ENV_VAR, data_dir.join("hustler_core.db").as_os_str())
             .env(TOKEN_ENV_VAR, &token)
             .env(PORT_ENV_VAR, port.to_string())
             .stdin(Stdio::null())
@@ -608,13 +657,15 @@ pub fn run() {
                 )?;
             }
 
+            let data_dir = resolve_runtime_data_dir(app.handle()).expect("Veri dizini hazırlanamadı");
+            let _ = app.asset_protocol_scope().allow_directory(&data_dir, true);
             let (_child, port, token) =
-                spawn_sidecar().expect("Sidecar başlatılamadı");
+                spawn_sidecar(&data_dir).expect("Sidecar başlatılamadı");
 
             log::info!("Sidecar bağlandı: port={port}");
 
             let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(5))
                 .build()
                 .expect("HTTP client oluşturulamadı");
 
@@ -654,4 +705,41 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_route_allowed_valid_and_query_params() {
+        assert!(is_route_allowed("/api/v1/jobs?limit=20"));
+        assert!(is_route_allowed("/api/v1/channels?refresh=true"));
+        assert!(is_route_allowed("/api/v1/script"));
+        assert!(is_route_allowed("/api/v1/session/active"));
+        assert!(is_route_allowed("/health"));
+        assert!(is_route_allowed("/events"));
+        assert!(is_route_allowed("/api/v1/system/shutdown"));
+    }
+
+    #[test]
+    fn test_is_route_allowed_traversal_and_invalid() {
+        assert!(!is_route_allowed("/api/v1/channels/../admin"));
+        assert!(!is_route_allowed("//evil.com"));
+        assert!(!is_route_allowed("/admin"));
+        assert!(!is_route_allowed(""));
+        assert!(!is_route_allowed("api/v1/jobs"));
+        assert!(!is_route_allowed("/api/v1/unknown"));
+    }
+
+    #[test]
+    fn test_resolve_route_timeout_secs() {
+        assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/templates/from-url"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/templates/tpl1/tts?lang=tr"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/templates/tpl1/render"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/pipeline/audio"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/pipeline/preview"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/jobs?limit=20"), 30);
+        assert_eq!(resolve_route_timeout_secs("/health"), 30);
+    }
 }

@@ -320,6 +320,16 @@ export function validateMediaSource(src: string): string {
   return src
 }
 
+let runtimeDataDir = ''
+
+export function setRuntimeDataDir(dir: string): void {
+  runtimeDataDir = (dir || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+}
+
+export function getRuntimeDataDir(): string {
+  return runtimeDataDir
+}
+
 /**
  * Yerel disk dosya yolunu (C:\... veya renders/...) Tauri WebView2 içinde oynatılabilecek
  * güvenli https://asset.localhost/... protokolüne dönüştürür ve doğrular.
@@ -336,10 +346,15 @@ export function toSafeAssetUrl(filePath: string): string {
     return validateMediaSource(trimmed)
   }
 
+  const isAbsolute = trimmed.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(trimmed)
+  const resolvedPath = runtimeDataDir && !isAbsolute
+    ? `${runtimeDataDir}/${trimmed.replace(/\\/g, '/').replace(/^\/+/, '')}`
+    : trimmed
+
   // Tauri çalışma zamanı convertFileSrc desteği (@tauri-apps/api/core)
   try {
     if (typeof window !== 'undefined' && (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } }).__TAURI_INTERNALS__?.convertFileSrc) {
-      const converted = convertFileSrc(trimmed, 'asset')
+      const converted = convertFileSrc(resolvedPath, 'asset')
       return validateMediaSource(converted)
     }
   } catch {
@@ -347,7 +362,7 @@ export function toSafeAssetUrl(filePath: string): string {
   }
 
   // Windows sürücü harfi (C:\ veya C:/) veya göreli yolu https://asset.localhost/ protokolüne dönüştür
-  const normalized = trimmed.replace(/\\/g, '/')
+  const normalized = resolvedPath.replace(/\\/g, '/')
   const cleanPath = normalized.startsWith('/') ? normalized.slice(1) : normalized
   const assetUrl = `https://asset.localhost/${cleanPath}`
   return validateMediaSource(assetUrl)

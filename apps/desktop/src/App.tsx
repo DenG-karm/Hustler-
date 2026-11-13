@@ -6,9 +6,9 @@ import { StatusBar } from './components/ui/StatusBar/StatusBar'
 import { ColdStartSplash } from './components/ui/ColdStartSplash'
 import { HustlerAiWidget } from './components/assistant/HustlerAiWidget'
 import { ChannelsScreen } from './components/channels/ChannelsScreen'
-import { TemplateManager } from './components/templates/TemplateManager'
 import { AppIcon } from './components/ui/AppIcon'
 import { getIpcClient } from './lib/ipc'
+import { setRuntimeDataDir } from './lib/securityGuard'
 import { useFlowStore } from './store/flowStore'
 import { useSupervisorStore } from './store/supervisorStore'
 
@@ -22,6 +22,7 @@ interface SystemConfigStatus {
   ffmpeg_ready: boolean
   ffprobe_ready: boolean
   ytdlp_ready: boolean
+  data_dir?: string
 }
 
 export function App() {
@@ -68,14 +69,31 @@ export function App() {
   }
 
   useEffect(() => {
+    void getIpcClient()
+      .proxyRequest?.('GET', '/api/v1/channels/system-config')
+      ?.then((res) => {
+        if (res?.body) {
+          const cfg = res.body as unknown as SystemConfigStatus
+          if (cfg.data_dir) setRuntimeDataDir(cfg.data_dir)
+          setSysConfig(cfg)
+        }
+      })
+      ?.catch(() => {})
+  }, [])
+
+  useEffect(() => {
     if (activeTab !== 'settings') return
     setConfigSavedMsg('')
     void getIpcClient()
-      .proxyRequest('GET', '/api/v1/channels/system-config')
-      .then((res) => {
-        if (res?.body) setSysConfig(res.body as unknown as SystemConfigStatus)
+      .proxyRequest?.('GET', '/api/v1/channels/system-config')
+      ?.then((res) => {
+        if (res?.body) {
+          const cfg = res.body as unknown as SystemConfigStatus
+          if (cfg.data_dir) setRuntimeDataDir(cfg.data_dir)
+          setSysConfig(cfg)
+        }
       })
-      .catch(() => {})
+      ?.catch(() => {})
   }, [activeTab])
 
   const handleSaveSystemConfig = async () => {
@@ -88,7 +106,11 @@ export function App() {
         groq_api_key: groqKey.trim() || undefined,
         elevenlabs_api_key: elevenKey.trim() || undefined,
       })
-      if (res?.body) setSysConfig(res.body as unknown as SystemConfigStatus)
+      if (res?.body) {
+        const cfg = res.body as unknown as SystemConfigStatus
+        if (cfg.data_dir) setRuntimeDataDir(cfg.data_dir)
+        setSysConfig(cfg)
+      }
       setGeminiKey('')
       setGroqKey('')
       setElevenKey('')
@@ -101,19 +123,19 @@ export function App() {
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#F8F9FA] dark:bg-zinc-950 text-text-primary" data-testid="app-root">
+    <div className="flex h-screen w-screen overflow-hidden bg-[#F7F9FC] text-[#07090E]" data-testid="app-root">
       <main className="flex-1 flex flex-col h-full overflow-hidden">
-        <header className="h-16 flex items-center justify-between px-6 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shrink-0 relative select-none">
+        <header className="h-16 flex items-center justify-between px-6 bg-white border-b border-[#E2E8F0] shrink-0 relative select-none">
           <div className="flex items-center gap-3 text-xs">
             <button type="button" onClick={goHome} className="flex items-center gap-1.5 text-xs cursor-pointer bg-transparent border-0 p-0">
-              <span className="text-zinc-400">Workspace</span>
-              <span className="text-zinc-300 dark:text-zinc-600">/</span>
-              <span className="font-semibold text-zinc-900 dark:text-zinc-200">Main</span>
+              <span className="text-[#64748B]">Workspace</span>
+              <span className="text-[#CBD5E1]">/</span>
+              <span className="font-semibold text-[#07090E]">Main</span>
             </button>
           </div>
 
           <div className="absolute left-1/2 -translate-x-1/2 flex items-center justify-center">
-            <button type="button" onClick={goHome} className="text-[22px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 cursor-pointer bg-transparent border-0 p-0">
+            <button type="button" onClick={goHome} className="text-[22px] font-semibold tracking-tight text-[#07090E] cursor-pointer bg-transparent border-0 p-0">
               Hustler
             </button>
           </div>
@@ -122,14 +144,14 @@ export function App() {
             <div
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono border ${
                 connectionState === 'connected'
-                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+                  ? 'bg-emerald-500/10 text-emerald-700 border-emerald-500/20'
                   : connectionState === 'reconnecting'
                   ? 'bg-warning/15 text-warning border-warning/30 animate-pulse'
-                  : 'bg-zinc-200/60 dark:bg-zinc-800/60 text-zinc-500 border-zinc-300 dark:border-zinc-700'
+                  : 'bg-[#EEF2F6] text-[#64748B] border-[#CBD5E1]'
               }`}
               data-testid="connection-status-indicator"
             >
-              <span className={`w-1.5 h-1.5 rounded-full ${connectionState === 'connected' ? 'bg-emerald-400' : connectionState === 'reconnecting' ? 'bg-warning' : 'bg-zinc-500'}`} />
+              <span className={`w-1.5 h-1.5 rounded-full ${connectionState === 'connected' ? 'bg-emerald-500' : connectionState === 'reconnecting' ? 'bg-warning' : 'bg-[#64748B]'}`} />
               <span>
                 {connectionState === 'connected' ? 'Event Stream Bağlı' : connectionState === 'reconnecting' ? `Yeniden Bağlanılıyor (${reconnectAttempt})` : 'Bağlantı Bekleniyor'}
               </span>
@@ -138,7 +160,7 @@ export function App() {
             <button
               type="button"
               onClick={goHome}
-              className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer flex items-center gap-1.5 bg-white dark:bg-zinc-900"
+              className="p-1.5 rounded-lg border border-[#E2E8F0] text-[#334155] hover:bg-[#F1F5F9] cursor-pointer flex items-center gap-1.5 bg-white"
               title="Ana Sayfaya Dön"
               aria-label="Ana Sayfaya Dön"
               data-testid="home-nav-btn"
@@ -151,19 +173,19 @@ export function App() {
               type="button"
               onClick={() => setIsAiOpen(!isAiOpen)}
               className={`p-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
-                isAiOpen ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 border-zinc-300 dark:border-zinc-700' : 'text-zinc-500 border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900'
+                isAiOpen ? 'bg-[#EEF2F6] text-[#0A192F] border-[#CBD5E1]' : 'text-[#64748B] border-[#E2E8F0] bg-white hover:bg-[#F1F5F9]'
               }`}
               title="Hustler AI Asistanı"
               aria-label="Hustler AI Asistanı"
             >
-              <AppIcon name="spark" className="w-3.5 h-3.5 text-zinc-900 dark:text-zinc-100" />
+              <AppIcon name="spark" className="w-3.5 h-3.5 text-[#0A192F]" />
               <span className="hidden md:inline text-[11px] font-semibold">AI</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveView('settings')}
-              className="p-1.5 text-zinc-400 hover:text-zinc-600 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer text-sm leading-none flex items-center justify-center"
+              className="p-1.5 text-[#64748B] hover:text-[#07090E] rounded-lg hover:bg-[#F1F5F9] cursor-pointer text-sm leading-none flex items-center justify-center"
               title="Ayarlar"
               aria-label="Ayarlar"
             >
@@ -176,25 +198,23 @@ export function App() {
           <div className="flex-1 overflow-hidden flex flex-col">
             {activeTab === 'pipeline' ? (
               <div className="flex-1 overflow-hidden"><FlowContainer /></div>
-            ) : activeTab === 'templates' ? (
-              <div className="flex-1 overflow-y-auto"><TemplateManager /></div>
             ) : activeTab === 'channels' ? (
               <div className="flex-1 overflow-hidden"><ChannelsScreen /></div>
             ) : (
               <div className="flex-1 overflow-y-auto p-6">
                 <div className="max-w-4xl mx-auto space-y-6">
-                  <div className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex items-center justify-between">
+                  <div className="p-5 rounded-xl border border-[#E2E8F0] bg-white flex items-center justify-between">
                     <div>
-                      <h2 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">Ayarlar ve Sistem Sağlık Merkezi</h2>
-                      <p className="text-[11px] text-zinc-500 font-mono mt-1">ZERO-NETWORK • JobObject • SHA-256 Önbellek • AI & Medya Motorları</p>
+                      <h2 className="text-sm font-bold text-[#07090E]">Ayarlar ve Sistem Sağlık Merkezi</h2>
+                      <p className="text-[11px] text-[#64748B] font-mono mt-1">ZERO-NETWORK • JobObject • SHA-256 Önbellek • AI & Medya Motorları</p>
                     </div>
-                    <button type="button" onClick={goHome} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 cursor-pointer">
+                    <button type="button" onClick={goHome} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0A192F] hover:bg-[#0F2544] text-white cursor-pointer">
                       Kanallara Dön
                     </button>
                   </div>
 
-                  <div className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 space-y-4">
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500 font-mono">1. Sistem ve Motor Sağlık Durumu</h3>
+                  <div className="p-5 rounded-xl border border-[#E2E8F0] bg-white space-y-4">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-[#64748B] font-mono">1. Sistem ve Motor Sağlık Durumu</h3>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                       {[
                         [
@@ -218,9 +238,9 @@ export function App() {
                           sysConfig?.ytdlp_ready ? 'HAZIR' : 'BULUNAMADI',
                         ],
                       ].map(([label, ok, badge]) => (
-                        <div key={String(label)} className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 flex items-center justify-between bg-zinc-50/60 dark:bg-zinc-950/60">
-                          <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">{String(label)}</span>
-                          <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${ok ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20'}`}>
+                        <div key={String(label)} className="p-3.5 rounded-xl border border-[#E2E8F0] flex items-center justify-between bg-[#F7F9FC]">
+                          <span className="text-xs font-semibold text-[#07090E]">{String(label)}</span>
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${ok ? 'bg-emerald-500/10 text-emerald-700 border-emerald-500/20' : 'bg-amber-500/10 text-amber-700 border-amber-500/20'}`}>
                             {String(badge)}
                           </span>
                         </div>
@@ -228,8 +248,8 @@ export function App() {
                     </div>
                   </div>
 
-                  <div className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 space-y-4">
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500 font-mono">2. API Anahtarları Yapılandırması</h3>
+                  <div className="p-5 rounded-xl border border-[#E2E8F0] bg-white space-y-4">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-[#64748B] font-mono">2. API Anahtarları Yapılandırması</h3>
                     <div className="space-y-3">
                       {[
                         [
@@ -254,13 +274,13 @@ export function App() {
                           setElevenKey,
                         ],
                       ].map(([envKey, desc, masked, val, setter]) => (
-                        <div key={String(envKey)} className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-2 bg-zinc-50/40 dark:bg-zinc-950/40">
+                        <div key={String(envKey)} className="p-3.5 rounded-xl border border-[#E2E8F0] space-y-2 bg-[#F7F9FC]">
                           <div className="flex items-center justify-between">
                             <div>
-                              <span className="text-xs font-mono font-bold text-zinc-900 dark:text-zinc-100">{String(envKey)}</span>
-                              <p className="text-[11px] text-zinc-500">{String(desc)}</p>
+                              <span className="text-xs font-mono font-bold text-[#07090E]">{String(envKey)}</span>
+                              <p className="text-[11px] text-[#64748B]">{String(desc)}</p>
                             </div>
-                            <span className="px-2 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 text-[10px] font-mono text-zinc-600 dark:text-zinc-300">
+                            <span className="px-2 py-0.5 rounded bg-[#EEF2F6] text-[10px] font-mono text-[#334155]">
                               {String(masked || 'Tanımlı Değil')}
                             </span>
                           </div>
@@ -269,18 +289,18 @@ export function App() {
                             value={String(val)}
                             onChange={(e) => (setter as (v: string) => void)(e.target.value)}
                             placeholder={`${String(envKey)} değerini girin...`}
-                            className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs font-mono text-zinc-900 dark:text-zinc-100 outline-none focus:border-cyan-500"
+                            className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-mono text-[#07090E] outline-none focus:border-[#0A192F]"
                           />
                         </div>
                       ))}
                     </div>
                     <div className="flex items-center justify-between pt-2">
-                      <span className="text-xs font-mono text-emerald-600 dark:text-emerald-400">{configSavedMsg}</span>
+                      <span className="text-xs font-mono text-emerald-700">{configSavedMsg}</span>
                       <button
                         type="button"
                         disabled={isSavingConfig}
                         onClick={() => void handleSaveSystemConfig()}
-                        className="px-4 py-2 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer disabled:opacity-50"
+                        className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#0A192F] hover:bg-[#0F2544] text-white cursor-pointer disabled:opacity-50"
                       >
                         {isSavingConfig ? 'Kaydediliyor...' : 'Ayarları Kaydet ve Motorları Güncelle'}
                       </button>

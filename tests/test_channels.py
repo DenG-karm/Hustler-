@@ -613,6 +613,91 @@ async def test_channel_system_config_routes(
         assert saved_updates.get("GEMINI_API_KEY") == "AIzaSyTestKey1234567890X9A"
 
 
+@pytest.mark.asyncio
+async def test_upload_channel_media_security_validation(
+    temp_db: Database, channel_repo: ChannelRepository
+) -> None:
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = temp_db
+    app.state.channel_repo = channel_repo
+    app.include_router(channels_router, prefix="/api/v1")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+
+    chan = await channel_repo.create("Test Kanal", "https://youtube.com/@test", "Açıklama")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        res_py = await client.post(
+            f"/api/v1/channels/{chan.id}/media-upload",
+            json={"filename": "exploit.py", "content_base64": "cHJpbnQoMSk="},
+            headers=headers,
+        )
+        assert res_py.status_code == 400
+
+        res_env = await client.post(
+            f"/api/v1/channels/{chan.id}/media-upload",
+            json={"filename": ".env", "content_base64": "RkFLRT0x"},
+            headers=headers,
+        )
+        assert res_env.status_code == 400
+
+        res_trav = await client.post(
+            f"/api/v1/channels/{chan.id}/media-upload",
+            json={"filename": "test.mp4", "source_path": "../../../etc/passwd"},
+            headers=headers,
+        )
+        assert res_trav.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_invalid_free_template_id_rejection(
+    temp_db: Database, channel_repo: ChannelRepository
+) -> None:
+    from services.core.hustler.api.routes.channels import _ensure_template
+    from fastapi import HTTPException
+
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = temp_db
+    app.state.channel_repo = channel_repo
+    app.include_router(channels_router, prefix="/api/v1")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+
+    chan = await channel_repo.create("Test Kanal", "https://youtube.com/@test", "Açıklama")
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _ensure_template(channel_repo, chan.id, "free_../../evil")
+    assert exc_info.value.status_code == 400
+    assert "Geçersiz şablon kimliği" in str(exc_info.value.detail)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        res = await client.post(
+            f"/api/v1/channels/{chan.id}/templates/free_.._evil/update",
+            json={"title": "Hacked"},
+            headers=headers,
+        )
+        assert res.status_code == 400
+        assert "Geçersiz şablon kimliği" in res.json().get("detail", "")
+
+
+def test_escape_ass_path_sanitization_and_rejection() -> None:
+    from services.core.hustler.generators.timeline_compiler import escape_ass_path
+
+    escaped = escape_ass_path("cache_audio/a'b;[out].ass")
+    assert r"\'" in escaped
+    assert r"\;" in escaped
+    assert r"\[" in escaped
+    assert r"\]" in escaped
+    assert escaped == r"cache_audio/a\'b\;\[out\].ass"
+
+    with pytest.raises(ValueError, match="Geçersiz altyazı dosya yolu"):
+        escape_ass_path("cache_audio/sub\nname.ass")
+
+
 
 
 

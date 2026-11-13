@@ -54,6 +54,7 @@ def _is_safe_loopback_http(src: str) -> bool:
     return (
         src.startswith("http://localhost")
         or src.startswith("http://ipc.localhost")
+        or src.startswith("http://asset.localhost")
         or src.startswith("http://127.0.0.1")
     )
 
@@ -109,6 +110,31 @@ def _audit_capabilities_dir(cap_dir: Path) -> list[str]:
     return errors
 
 
+def _audit_asset_protocol_scope(conf: dict[str, object]) -> list[str]:
+    errors: list[str] = []
+    app_val = conf.get("app")
+    app_dict = app_val if isinstance(app_val, dict) else {}
+    sec_val = app_dict.get("security")
+    sec_dict = sec_val if isinstance(sec_val, dict) else {}
+    proto_val = sec_dict.get("assetProtocol")
+    proto_dict = proto_val if isinstance(proto_val, dict) else {}
+    raw_scope = proto_dict.get("scope")
+
+    if not isinstance(raw_scope, list) or not raw_scope:
+        return ["tauri.conf.json içinde app.security.assetProtocol.scope boş veya tanımlı değil!"]
+
+    forbidden_exact = {"**", "*", "/*", "\\*", "C:\\*", "C:/*", "C:\\**", "C:/**"}
+    forbidden_prefixes = ("$HOME", "$DESKTOP", "$DOCUMENT", "$DOWNLOAD")
+
+    for item in raw_scope:
+        scope_str = str(item).strip()
+        if scope_str in forbidden_exact or scope_str.startswith(forbidden_prefixes):
+            errors.append(
+                f"Tauri assetProtocol.scope içinde güvensiz tam disk / kök erişim yolu tespit edildi: {scope_str}"
+            )
+    return errors
+
+
 def audit_tauri_csp_and_permissions(repo_root: Path = REPO_ROOT) -> list[str]:
     errors: list[str] = []
     tauri_conf_path = repo_root / "apps" / "desktop" / "src-tauri" / "tauri.conf.json"
@@ -116,7 +142,8 @@ def audit_tauri_csp_and_permissions(repo_root: Path = REPO_ROOT) -> list[str]:
         return [f"Tauri yapılandırma dosyası bulunamadı: {tauri_conf_path}"]
 
     try:
-        conf = json.loads(tauri_conf_path.read_text(encoding="utf-8"))
+        conf_raw = json.loads(tauri_conf_path.read_text(encoding="utf-8"))
+        conf = conf_raw if isinstance(conf_raw, dict) else {}
     except Exception as e:
         return [f"tauri.conf.json okunamadı: {e}"]
 
@@ -129,6 +156,7 @@ def audit_tauri_csp_and_permissions(repo_root: Path = REPO_ROOT) -> list[str]:
 
     cap_dir = repo_root / "apps" / "desktop" / "src-tauri" / "capabilities"
     errors.extend(_audit_capabilities_dir(cap_dir))
+    errors.extend(_audit_asset_protocol_scope(conf))
     return errors
 
 

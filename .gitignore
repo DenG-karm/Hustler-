@@ -46,3 +46,6 @@ build/
 apps/desktop/src-tauri/binaries/
 assets/channel_media/*
 !assets/channel_media/.gitkeep
+
+cache_audio/
+renders/

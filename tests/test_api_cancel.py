@@ -123,3 +123,78 @@ async def test_cancel_already_terminal_job_returns_rfc7807_conflict(
     assert data["status"] == 409
     assert "https://hustler.local/errors/409" in data["type"]
     assert "sonlanmış" in data["detail"].lower() or "iptal" in data["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_cancel_render_runner_does_not_raise_job_state_error(
+    client: AsyncClient, test_env: tuple[JobRepository, EventBroker]
+) -> None:
+    from services.core.hustler.api.routes.pipeline import _handle_render_cancellation
+    from services.core.hustler.storage.jobs import JobStateError
+
+    repo, broker = test_env
+    job_id = await repo.create()
+    await repo.update(job_id, JobStatus.RENDERING, 15)
+
+    async def runner() -> None:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await _handle_render_cancellation(job_id, repo, broker)
+            raise
+
+    task = asyncio.create_task(runner())
+    app.state.running_jobs[job_id] = task
+    await asyncio.sleep(0)
+
+    resp = await client.post(f"/api/v1/jobs/{job_id}/cancel")
+    assert resp.status_code == 200
+
+    results = await asyncio.gather(task, return_exceptions=True)
+    assert len(results) == 1
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert not isinstance(results[0], JobStateError)
+
+    job = await repo.get(job_id)
+    assert job is not None
+    assert job.status is JobStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_pipeline_trigger_render_completes_and_cleans_running_jobs(
+    client: AsyncClient, test_env: tuple[JobRepository, EventBroker]
+) -> None:
+    import shutil
+
+    repo, _ = test_env
+    app.state.cpu_budget = asyncio.Semaphore(1)
+
+    resp = await client.post(
+        "/api/v1/pipeline/render",
+        json={"script_id": "scr_render_1", "profile": "DRAFT"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    job_id = str(data["job_id"])
+    out_path = Path(str(data["output_path"]))
+
+    task = app.state.running_jobs.get(job_id)
+    if task is not None:
+        await asyncio.wait_for(task, timeout=60.0)
+    else:
+        for _ in range(50):
+            cur = await repo.get(job_id)
+            if cur is not None and cur.status is JobStatus.COMPLETED:
+                break
+            await asyncio.sleep(0.05)
+
+    assert app.state.running_jobs == {}
+    job = await repo.get(job_id)
+    assert job is not None
+    assert job.status is JobStatus.COMPLETED
+
+    assert out_path.is_file()
+    if shutil.which("ffmpeg"):
+        assert out_path.stat().st_size > 1000
+    else:
+        assert out_path.stat().st_size > 32

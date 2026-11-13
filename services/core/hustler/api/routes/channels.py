@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 from dataclasses import asdict, dataclass, field
 import json
 import os
@@ -18,6 +19,9 @@ from services.core.hustler.api.auth import verify_token
 from services.core.hustler.api.routes.pipeline import (
     AudioRequest,
     StudioSubtitleStyle,
+    _get_cpu_budget,
+    _handle_render_cancellation,
+    _resolve_active_encoder,
     _resolve_chat_llm,
     _resolve_env_key,
     _write_valid_mp4_stub,
@@ -32,8 +36,16 @@ from services.core.hustler.generators.timeline_compiler import (
     TimelineCompiler,
     has_audio_stream,
 )
+from services.core.hustler.infrastructure.event_broker import EventBroker
 from services.core.hustler.infrastructure.youtube_downloader import YouTubeDownloader
 from services.core.hustler.providers.transcript import TranscriptProvider
+from services.core.hustler.render.ffmpeg_runner import (
+    FFmpegRunner,
+    RenderFailed,
+    RenderProgress,
+    RenderStalled,
+    RenderTimeout,
+)
 from services.core.hustler.services.channel_profile import (
     ChannelProfile,
     build_channel_nle_presets,
@@ -41,6 +53,12 @@ from services.core.hustler.services.channel_profile import (
 )
 from services.core.hustler.services.channel_stats import fetch_channel_live_stats
 from services.core.hustler.storage.channels import Channel, ChannelRepository, ChannelTemplate
+from services.core.hustler.storage.jobs import (
+    TERMINAL_STATUSES,
+    JobRepository,
+    JobStateError,
+    JobStatus,
+)
 
 import structlog
 
@@ -190,6 +208,13 @@ def _mask_key(val: str) -> str:
     return f"{clean[:4]}...{clean[-4:]}" if len(clean) >= 8 else "****"
 
 
+def _resolve_persist_env_path() -> Path:
+    raw = os.environ.get("HUSTLER_DATA_DIR", "").strip()
+    if raw:
+        return Path(raw).resolve() / ".env"
+    return Path(__file__).resolve().parents[5] / ".env"
+
+
 def _build_system_config() -> dict[str, object]:
     gemini_key = _resolve_env_key("GEMINI_API_KEY")
     groq_key = _resolve_env_key("GROQ_API_KEY")
@@ -198,6 +223,8 @@ def _build_system_config() -> dict[str, object]:
     ffmpeg_ok = bool(shutil.which("ffmpeg"))
     ffprobe_ok = bool(shutil.which("ffprobe"))
     ytdlp_ok = bool(shutil.which("yt-dlp"))
+    raw_data_dir = os.environ.get("HUSTLER_DATA_DIR", "").strip()
+    data_dir_path = Path(raw_data_dir).resolve() if raw_data_dir else Path.cwd().resolve()
     return {
         "gemini_configured": bool(gemini_key),
         "gemini_masked": _mask_key(gemini_key),
@@ -212,13 +239,14 @@ def _build_system_config() -> dict[str, object]:
         "ffmpeg_ready": ffmpeg_ok,
         "ffprobe_ready": ffprobe_ok,
         "ytdlp_ready": ytdlp_ok,
+        "data_dir": data_dir_path.as_posix(),
     }
 
 
 def _persist_env_updates(updates: dict[str, str]) -> None:
     for k, v in updates.items():
         os.environ[k] = v
-    env_path = Path(__file__).resolve().parents[5] / ".env"
+    env_path = _resolve_persist_env_path()
     existing = env_path.read_text(encoding="utf-8", errors="ignore").splitlines() if env_path.is_file() else []
     kept = [ln for ln in existing if not any(ln.strip().startswith(f"{k}=") for k in updates)]
     for k, v in updates.items():
@@ -613,18 +641,57 @@ def _p_slot(
     }
 
 
+_ALLOWED_MEDIA_EXTS: set[str] = {
+    ".mp4", ".mov", ".webm", ".mkv", ".avi",
+    ".mp3", ".wav", ".m4a",
+    ".png", ".jpg", ".jpeg", ".webp",
+}
+
+
+def _validate_filename_ext(filename: str) -> None:
+    fn = filename.strip()
+    if fn and Path(fn).suffix.lower() not in _ALLOWED_MEDIA_EXTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Desteklenmeyen dosya uzantısı",
+        )
+
+
+def _validate_source_path(source_path: str) -> Path | None:
+    raw = source_path.strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if (
+        ".." in p.parts
+        or p.is_symlink()
+        or not p.is_file()
+        or p.suffix.lower() not in _ALLOWED_MEDIA_EXTS
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Geçersiz veya güvensiz kaynak dosya yolu",
+        )
+    return p
+
+
+def _validate_media_upload(filename: str, source_path: str) -> Path | None:
+    _validate_filename_ext(filename)
+    return _validate_source_path(source_path)
+
+
 @router.post("/channels/{channel_id}/media-upload")
 async def upload_channel_media(
     channel_id: str, payload: MediaUploadRequest, request: Request
 ) -> dict[str, object]:
     _ = _repo(request)
+    src = _validate_media_upload(payload.filename, payload.source_path)
     safe_ch = re.sub(r"[^a-zA-Z0-9._-]", "_", channel_id) or "default"
     media_dir = Path("assets/channel_media") / safe_ch
     media_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", Path(payload.filename or "media.mp4").name) or "media.mp4"
     dest = media_dir / safe_name
-    src = Path(payload.source_path.strip()) if payload.source_path.strip() else None
-    if src is not None and src.is_file():
+    if src is not None:
         if src.resolve() != dest.resolve():
             shutil.copy2(src, dest)
     elif payload.content_base64.strip():
@@ -778,6 +845,10 @@ async def create_channel_template(
 async def _ensure_template(
     repo: ChannelRepository, channel_id: str, template_id: str, title: str = "Serbest Kurgu"
 ) -> Optional[ChannelTemplate]:
+    if template_id.startswith("free_") and not re.fullmatch(r"free_[a-zA-Z0-9_-]{1,64}", template_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Geçersiz şablon kimliği"
+        )
     tpl = await repo.get_template(channel_id, template_id)
     if tpl is None and template_id.startswith("free_"):
         tpl = await repo.create_template(
@@ -1316,19 +1387,72 @@ async def _run_render_ffmpeg(cmd: list[str], required_inputs: list[str], output_
         )
 
 
-@router.post("/channels/{channel_id}/templates/{template_id}/render")
-async def synthesize_and_render_template(
-    channel_id: str, template_id: str, payload: TemplateTtsRequest, request: Request
-) -> dict[str, object]:
-    """Şablon metnini ElevenLabs ile seslendirir, .ass altyazıyı üretir ve medya katmanlarıyla Reels/Shorts MP4 derler."""
+@dataclass(frozen=True)
+class _PreparedTemplateRender:
+    channel_id: str
+    template_id: str
+    narration: str
+    voice_id: str
+    audio_path: str
+    ass_path: str
+    dur: float
+    cues: list[dict[str, object]]
+    clips: list[SlotClip]
+    prof: RenderProfile
+    encoder: str
+    total_sec: float
+    mode: Literal["blueprint", "broll"]
+    base_video: str
+    mix: AudioMixSpec
+    required_inputs: list[str]
+    out_rel: str
+
+
+def _validate_render_inputs(
+    tpl: ChannelTemplate,
+    clips: list[SlotClip],
+    audio_path: str,
+    mode: Literal["blueprint", "broll"],
+) -> tuple[bool, list[str]]:
+    has_slot_media = any(c.media for c in clips)
+    use_base = bool(tpl.base_video_path) and mode == "blueprint"
+    if not has_slot_media and not use_base:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Render için en az bir sahne medyası gerekir (B-Roll modunda referans video kullanılmaz).",
+        )
+    required = [audio_path]
+    for clip in clips:
+        required.extend(clip.media)
+    if use_base:
+        required.append(tpl.base_video_path)
+    missing = [Path(p).name for p in required if not Path(p).is_file()]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Render için eksik medya dosyası: {', '.join(missing)}",
+        )
+    return use_base, required
+
+
+async def _prepare_template_render(
+    channel_id: str,
+    template_id: str,
+    payload: TemplateTtsRequest,
+    request: Request,
+) -> tuple[ChannelRepository, ChannelTemplate, _PreparedTemplateRender]:
     repo = _repo(request)
     tpl = await _ensure_template(repo, channel_id, template_id)
     if tpl is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Şablon bulunamadı")
+    if not shutil.which("ffmpeg"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="FFmpeg bulunamadı. Render için FFmpeg kurulu ve PATH üzerinde olmalıdır.",
+        )
 
     narration = (payload.narration_script or tpl.narration_script or tpl.title).strip()
     voice_id = (payload.voice_id or tpl.voice_id or "21m00Tcm4TlvDq8ikWAM").strip()
-
     audio_res = await generate_audio(
         AudioRequest(script_id=tpl.id, text=narration, voice_id=voice_id, subtitle_style=payload.subtitle_style),
         request,
@@ -1339,55 +1463,300 @@ async def synthesize_and_render_template(
     cues = _build_template_cues(narration, dur)
 
     clips = _template_slot_clips(tpl.slots, dur)
-    has_slot_media = any(c.media for c in clips)
-    use_base = bool(tpl.base_video_path) and payload.mode == "blueprint"
-    if not has_slot_media and not use_base:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Render için en az bir sahne medyası gerekir (B-Roll modunda referans video kullanılmaz).",
-        )
+    use_base, required = _validate_render_inputs(tpl, clips, audio_path, payload.mode)
 
-    out_rel = f"renders/{tpl.id}_reels.mp4"
     prof = RenderProfile.FINAL if payload.profile.upper() == "FINAL" else RenderProfile.DRAFT
-    total = max(c.end_sec for c in clips)
+    encoder = await _resolve_active_encoder(payload.profile, request)
+    total_sec = max(c.end_sec for c in clips)
     template_audio = (
-        use_base and payload.original_audio and payload.template_volume > 0
+        use_base
+        and payload.original_audio
+        and payload.template_volume > 0
         and await asyncio.to_thread(has_audio_stream, tpl.base_video_path)
     )
-    cmd = TimelineCompiler(prof).build(
-        clips,
-        audio_path=audio_path,
-        ass_path=ass_path,
-        output_path=out_rel,
-        total_sec=total,
-        mode=payload.mode,
-        base_video=tpl.base_video_path if use_base else "",
-        mix=AudioMixSpec(
-            template_volume=payload.template_volume / 100,
-            voice_volume=payload.voice_volume / 100,
-            duck=payload.auto_ducking,
-            template_available=template_audio,
-        ),
+    mix = AudioMixSpec(
+        template_volume=payload.template_volume / 100,
+        voice_volume=payload.voice_volume / 100,
+        duck=payload.auto_ducking,
+        template_available=template_audio,
     )
-    required = [audio_path, *(c_media for c in clips for c_media in c.media), *([tpl.base_video_path] if use_base else [])]
-    await _run_render_ffmpeg(cmd, required, out_rel)
-    updated = await repo.update_template(
-        channel_id,
-        template_id,
-        duration_sec=dur,
-        narration_script=narration,
-        subtitle_cues=cues,
+    out_rel = f"renders/{tpl.id}_reels.mp4"
+    prep = _PreparedTemplateRender(
+        channel_id=channel_id,
+        template_id=template_id,
+        narration=narration,
         voice_id=voice_id,
         audio_path=audio_path,
         ass_path=ass_path,
-        rendered_output_path=out_rel,
+        dur=dur,
+        cues=cues,
+        clips=clips,
+        prof=prof,
+        encoder=encoder,
+        total_sec=total_sec,
+        mode=payload.mode,
+        base_video=tpl.base_video_path if use_base else "",
+        mix=mix,
+        required_inputs=required,
+        out_rel=out_rel,
+    )
+    return repo, tpl, prep
+
+
+def _build_template_cmd(prep: _PreparedTemplateRender, encoder_override: str | None = None) -> list[str]:
+    if prep.prof == RenderProfile.DRAFT and encoder_override is None:
+        compiler = TimelineCompiler(prep.prof)
+    else:
+        eff = encoder_override or prep.encoder
+        compiler = TimelineCompiler(prep.prof, encoder=eff)
+    return compiler.build(
+        prep.clips,
+        audio_path=prep.audio_path,
+        ass_path=prep.ass_path,
+        output_path=prep.out_rel,
+        total_sec=prep.total_sec,
+        mode=prep.mode,
+        base_video=prep.base_video,
+        mix=prep.mix,
+    )
+
+
+async def _ensure_job_repo(request: Request) -> JobRepository:
+    existing = getattr(request.app.state, "job_repo", None)
+    if isinstance(existing, JobRepository):
+        return existing
+    db = getattr(request.app.state, "db", None)
+    if not isinstance(db, Database):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Veritabanı başlatılmamış (DB not initialized in app.state)",
+        )
+    job_repo = JobRepository(db)
+    await job_repo.init_table()
+    request.app.state.job_repo = job_repo
+    return job_repo
+
+
+async def _emit_template_job_progress(
+    job_id: str,
+    prep: _PreparedTemplateRender,
+    profile_label: str,
+    pct: int,
+    job_repo: JobRepository,
+    broker: EventBroker | None,
+) -> None:
+    step = f"Kareler işleniyor: %{pct}"
+    with contextlib.suppress(JobStateError):
+        await job_repo.update(job_id, JobStatus.RENDERING, progress_pct=pct, current_step=step)
+    if broker:
+        broker.broadcast("job_progress", {
+            "job_id": job_id,
+            "channel_id": prep.channel_id,
+            "template_id": prep.template_id,
+            "profile": profile_label,
+            "status": "RENDERING",
+            "progress": pct,
+            "step": step,
+        })
+
+
+async def _run_template_ffmpeg_once(
+    cmd: list[str],
+    prep: _PreparedTemplateRender,
+    profile_label: str,
+    job_id: str,
+    cpu_budget: asyncio.Semaphore,
+    job_repo: JobRepository,
+    broker: EventBroker | None,
+) -> None:
+    runner = FFmpegRunner(cpu_budget=cpu_budget, target_duration_sec=prep.total_sec)
+    async for evt in runner.run(cmd, prep.out_rel):
+        if isinstance(evt, RenderProgress):
+            pct = min(99, max(6, int(round(evt.progress))))
+            await _emit_template_job_progress(job_id, prep, profile_label, pct, job_repo, broker)
+
+
+async def _run_template_ffmpeg_with_fallback(
+    prep: _PreparedTemplateRender,
+    profile_label: str,
+    job_id: str,
+    cpu_budget: asyncio.Semaphore,
+    job_repo: JobRepository,
+    broker: EventBroker | None,
+) -> None:
+    Path(prep.out_rel).parent.mkdir(parents=True, exist_ok=True)
+    try:
+        await _run_template_ffmpeg_once(
+            _build_template_cmd(prep), prep, profile_label, job_id, cpu_budget, job_repo, broker
+        )
+    except RenderFailed as err:
+        if isinstance(err, (RenderTimeout, RenderStalled)) or prep.prof != RenderProfile.FINAL or prep.encoder == "libx264":
+            raise
+        logger.warning("template_job_gpu_fallback", failed_encoder=prep.encoder, error=str(err))
+        await _run_template_ffmpeg_once(
+            _build_template_cmd(prep, encoder_override="libx264"),
+            prep,
+            profile_label,
+            job_id,
+            cpu_budget,
+            job_repo,
+            broker,
+        )
+
+
+async def _mark_template_job_failed(
+    job_id: str,
+    prep: _PreparedTemplateRender,
+    exc: Exception,
+    job_repo: JobRepository,
+    broker: EventBroker | None,
+) -> None:
+    current = await job_repo.get(job_id)
+    if current is not None and current.status in TERMINAL_STATUSES:
+        return
+    msg = str(exc)[:300]
+    with contextlib.suppress(JobStateError):
+        await job_repo.update(job_id, JobStatus.FAILED, current_step="Hata", error_message=msg)
+    if broker:
+        broker.broadcast("job_failed", {
+            "job_id": job_id,
+            "channel_id": prep.channel_id,
+            "template_id": prep.template_id,
+            "status": "FAILED",
+            "error": msg,
+        })
+
+
+async def _run_template_render_job(
+    job_id: str,
+    prep: _PreparedTemplateRender,
+    profile_label: str,
+    repo: ChannelRepository,
+    job_repo: JobRepository,
+    broker: EventBroker | None,
+    cpu_budget: asyncio.Semaphore,
+    running_jobs: object = None,
+) -> None:
+    try:
+        await _run_template_ffmpeg_with_fallback(prep, profile_label, job_id, cpu_budget, job_repo, broker)
+        await repo.update_template(prep.channel_id, prep.template_id, rendered_output_path=prep.out_rel)
+        await job_repo.update(
+            job_id, JobStatus.COMPLETED, progress_pct=100, current_step="Tamamlandı", output_path=prep.out_rel
+        )
+        if broker:
+            broker.broadcast("job_completed", {
+                "job_id": job_id,
+                "channel_id": prep.channel_id,
+                "template_id": prep.template_id,
+                "status": "COMPLETED",
+                "output_path": prep.out_rel,
+                "audio_path": prep.audio_path,
+            })
+    except asyncio.CancelledError:
+        await _handle_render_cancellation(job_id, job_repo, broker)
+        raise
+    except Exception as exc:
+        await _mark_template_job_failed(job_id, prep, exc, job_repo, broker)
+    finally:
+        if isinstance(running_jobs, dict):
+            running_jobs.pop(job_id, None)
+
+
+@router.post("/channels/{channel_id}/templates/{template_id}/render")
+async def synthesize_and_render_template(
+    channel_id: str, template_id: str, payload: TemplateTtsRequest, request: Request
+) -> dict[str, object]:
+    """Şablon metnini ElevenLabs ile seslendirir, .ass altyazıyı üretir ve medya katmanlarıyla Reels/Shorts MP4 derler."""
+    repo, tpl, prep = await _prepare_template_render(channel_id, template_id, payload, request)
+    cmd = _build_template_cmd(prep)
+    try:
+        await _run_render_ffmpeg(cmd, prep.required_inputs, prep.out_rel)
+    except HTTPException as exc:
+        can_fallback = (
+            exc.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+            and prep.prof == RenderProfile.FINAL
+            and prep.encoder != "libx264"
+        )
+        if not can_fallback:
+            raise
+        logger.warning("template_gpu_encoder_fallback", failed_encoder=prep.encoder)
+        cmd = _build_template_cmd(prep, encoder_override="libx264")
+        await _run_render_ffmpeg(cmd, prep.required_inputs, prep.out_rel)
+
+    updated = await repo.update_template(
+        channel_id,
+        template_id,
+        duration_sec=prep.dur,
+        narration_script=prep.narration,
+        subtitle_cues=prep.cues,
+        voice_id=prep.voice_id,
+        audio_path=prep.audio_path,
+        ass_path=prep.ass_path,
+        rendered_output_path=prep.out_rel,
     )
     return {
         "template": (updated or tpl).to_dict(),
-        "audio_path": audio_path,
-        "ass_path": ass_path,
-        "rendered_output_path": out_rel,
-        "duration_seconds": dur,
+        "audio_path": prep.audio_path,
+        "ass_path": prep.ass_path,
+        "rendered_output_path": prep.out_rel,
+        "duration_seconds": prep.dur,
         "ffmpeg_args_count": len(cmd),
+    }
+
+
+@router.post("/channels/{channel_id}/templates/{template_id}/render-job", status_code=status.HTTP_202_ACCEPTED)
+async def start_template_render_job(
+    channel_id: str, template_id: str, payload: TemplateTtsRequest, request: Request
+) -> dict[str, object]:
+    """Şablon render işini arka planda başlatır; ilerleme/tamamlanma olaylarını SSE üzerinden yayınlar."""
+    repo, _tpl, prep = await _prepare_template_render(channel_id, template_id, payload, request)
+    await repo.update_template(
+        channel_id,
+        template_id,
+        duration_sec=prep.dur,
+        narration_script=prep.narration,
+        subtitle_cues=prep.cues,
+        voice_id=prep.voice_id,
+        audio_path=prep.audio_path,
+        ass_path=prep.ass_path,
+    )
+    job_repo = await _ensure_job_repo(request)
+    job_id = await job_repo.create()
+    step = f"Render başlatıldı ({prep.encoder})"
+    await job_repo.update(job_id, JobStatus.RENDERING, progress_pct=5, current_step=step)
+
+    broker_obj = getattr(request.app.state, "event_broker", None)
+    broker = broker_obj if isinstance(broker_obj, EventBroker) else None
+    if broker:
+        broker.broadcast("job_progress", {
+            "job_id": job_id,
+            "channel_id": channel_id,
+            "template_id": template_id,
+            "profile": payload.profile,
+            "status": "RENDERING",
+            "progress": 5,
+            "step": step,
+        })
+
+    running_jobs = getattr(request.app.state, "running_jobs", None)
+    if not isinstance(running_jobs, dict):
+        running_jobs = {}
+        request.app.state.running_jobs = running_jobs
+
+    task = asyncio.create_task(
+        _run_template_render_job(
+            job_id, prep, payload.profile, repo, job_repo, broker, _get_cpu_budget(request), running_jobs
+        )
+    )
+    running_jobs[job_id] = task
+
+    return {
+        "job_id": job_id,
+        "status": "RENDERING",
+        "progress": 5,
+        "encoder": prep.encoder,
+        "audio_path": prep.audio_path,
+        "ass_path": prep.ass_path,
+        "output_path": prep.out_rel,
     }
 

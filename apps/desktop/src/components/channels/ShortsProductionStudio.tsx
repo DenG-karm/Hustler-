@@ -40,6 +40,11 @@ interface ShortsProductionStudioProps {
   aiNotice?: string
   onSynthesizeVoice?: () => void
   onRender: () => void
+  renderProfile?: 'DRAFT' | 'FINAL'
+  onRenderProfileChange?: (profile: 'DRAFT' | 'FINAL') => void
+  renderProgress?: number | null
+  renderStep?: string
+  onCancelRender?: () => void
 }
 
 const DEFAULT_SUB_STYLE: SubtitleStyleConfig = { font: 'impact', size: 'lg', color: '#FFE600', yPct: 80, bgMode: 'box' }
@@ -185,7 +190,7 @@ const SlotPreview: FC<{
 }> = ({ type, path, label, fitMode = 'cover' }) => {
   const u = toSafeAssetUrl(path)
   const isVid = type === 'video'
-  const el = (cls: string) => (isVid ? <video src={u} className={cls} autoPlay muted loop playsInline /> : <img src={u} alt={label} className={cls} />)
+  const el = (cls: string) => (isVid ? <video src={u || undefined} className={cls} autoPlay muted loop playsInline /> : <img src={u || undefined} alt={label} className={cls} />)
   if (fitMode === 'contain') {
     return (
       <div className="relative w-full h-full overflow-hidden bg-black flex items-center justify-center">
@@ -320,7 +325,7 @@ const ResultPlayer: FC<{ path: string; title: string; onClose: () => void }> = (
         {failed ? (
           <p className="max-w-xs py-10 text-center text-xs text-zinc-500">Video yüklenemedi. Dosya taşınmış veya silinmiş olabilir; yeniden dışa aktarın.</p>
         ) : (
-          <video src={url} controls autoPlay playsInline onError={() => setFailed(true)} className="aspect-[9/16] max-h-[75vh] rounded-2xl bg-black" />
+          <video src={url || undefined} controls autoPlay playsInline onError={() => setFailed(true)} className="aspect-[9/16] max-h-[75vh] rounded-2xl bg-black" />
         )}
         <a href={url} download={`${title || 'shorts'}.mp4`} className={`${BTN_PRI} inline-flex items-center justify-center px-4`}>MP4 İndir</a>
       </div>
@@ -354,6 +359,11 @@ export const ShortsProductionStudio: FC<ShortsProductionStudioProps> = ({
   aiNotice,
   onSynthesizeVoice,
   onRender,
+  renderProfile = 'FINAL',
+  onRenderProfileChange,
+  renderProgress,
+  renderStep,
+  onCancelRender,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null)
   const voiceRef = useRef<HTMLAudioElement>(null)
@@ -639,6 +649,55 @@ export const ShortsProductionStudio: FC<ShortsProductionStudioProps> = ({
           {template.renderedOutputPath && (
             <button type="button" onClick={() => setIsResultOpen(true)} className={`${BTN_SEC} text-emerald-600 dark:text-emerald-400`} title="Son render sonucunu oynat">
               <span>Sonucu Oynat</span>
+            </button>
+          )}
+          {onRenderProfileChange && (
+            <div data-testid="studio-render-profile" className={`inline-flex rounded-lg p-0.5 bg-zinc-100 dark:bg-zinc-900 ${BORDER}`}>
+              {([
+                ['DRAFT', '540p Taslak'],
+                ['FINAL', '1080p HD'],
+              ] as const).map(([prof, label]) => (
+                <button
+                  key={prof}
+                  type="button"
+                  disabled={isRendering}
+                  onClick={() => onRenderProfileChange(prof)}
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold cursor-pointer disabled:opacity-50 ${
+                    renderProfile === prof
+                      ? `${ACT} shadow-2xs`
+                      : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          {isRendering && (
+            <div
+              data-testid="studio-render-progress"
+              title={renderStep || 'Render ediliyor'}
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-900 ${BORDER}`}
+            >
+              <span className="text-[10px] font-mono font-semibold text-zinc-700 dark:text-zinc-200">
+                %{Math.round(renderProgress ?? 0)}
+              </span>
+              <span className="w-12 h-1.5 rounded-full bg-zinc-300 dark:bg-zinc-700 overflow-hidden">
+                <span
+                  className="block h-full bg-zinc-900 dark:bg-zinc-100 transition-all"
+                  style={{ width: `${Math.min(100, Math.max(0, Math.round(renderProgress ?? 0)))}%` }}
+                />
+              </span>
+            </div>
+          )}
+          {isRendering && onCancelRender && (
+            <button
+              type="button"
+              data-testid="studio-cancel-render"
+              onClick={onCancelRender}
+              className={`${BTN_SEC} text-rose-600 dark:text-rose-400`}
+            >
+              İptal
             </button>
           )}
           <button type="button" disabled={isRendering} onClick={onRender} className={`${BTN_PRI} px-3`}>
@@ -1338,7 +1397,7 @@ export const ShortsProductionStudio: FC<ShortsProductionStudioProps> = ({
                 <div className={`relative w-full h-full overflow-hidden ${motionClass} ${transitionBurstClass}`}>
                   <video
                     ref={videoRef}
-                    src={toSafeAssetUrl(baseVideoPath)}
+                    src={toSafeAssetUrl(baseVideoPath) || undefined}
                     className="w-full h-full object-cover"
                     playsInline
                     loop

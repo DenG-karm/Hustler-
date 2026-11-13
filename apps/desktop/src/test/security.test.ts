@@ -327,6 +327,41 @@ describe('K-709: Arayüz Güvenlik ve CSP Doğrulama Testleri', () => {
       expect(csp).toMatch(/img-src\s+[^;]*data:/)
       expect(csp).toMatch(/font-src\s+[^;]*data:/)
     })
+
+    it('assetProtocol kapsamı tam diske açık olmamalı ve CSP media-src/img-src Windows asset.localhost loopback desteği içermelidir', () => {
+      const configPath = path.resolve(__dirname, '../../src-tauri/tauri.conf.json')
+      const rawConfig = fs.readFileSync(configPath, 'utf-8')
+      const config = JSON.parse(rawConfig) as {
+        app?: {
+          security?: {
+            csp?: string
+            assetProtocol?: {
+              enable?: boolean
+              scope?: string[]
+            }
+          }
+        }
+      }
+
+      const scope = config.app?.security?.assetProtocol?.scope
+      expect(scope).toBeDefined()
+      expect(Array.isArray(scope)).toBe(true)
+      expect(scope).not.toContain('**')
+      expect(scope).not.toContain('*')
+      expect(scope).toContain('$APPLOCALDATA/**')
+      expect(scope).toContain('$APPDATA/**')
+
+      const csp = config.app?.security?.csp
+      expect(csp).toBeDefined()
+      expect(typeof csp).toBe('string')
+
+      // media-src ve img-src direktiflerinin http://asset.localhost içerdiğini doğrula
+      expect(csp).toMatch(/media-src\s+[^;]*http:\/\/asset\.localhost/)
+      expect(csp).toMatch(/img-src\s+[^;]*http:\/\/asset\.localhost/)
+
+      // img-src içinde tek başına sınırsız https: bulunmadığını doğrula
+      expect(csp).not.toMatch(/img-src\s+[^;]*\bhttps:(?!\/\/)/)
+    })
   })
 
   // -------------------------------------------------------------------------

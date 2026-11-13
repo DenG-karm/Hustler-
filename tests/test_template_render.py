@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from pathlib import Path
 import asyncio
 import shutil
@@ -261,3 +261,111 @@ async def test_render_endpoint_produces_real_video_with_real_ffmpeg(
     assert res.status_code == 200, res.text
     out = Path(res.json()["rendered_output_path"])
     assert out.is_file() and out.stat().st_size > 1000
+
+
+@pytest.mark.asyncio
+async def test_render_final_hardware_encoder_falls_back_to_libx264(
+    render_env: tuple[FastAPI, ChannelRepository, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import services.core.hustler.api.routes.channels as ch_routes
+
+    app, repo, base = render_env
+    seen: list[list[str]] = []
+
+    async def fake_resolve_encoder(_profile: str, _request: object = None) -> str:
+        return "h264_nvenc"
+
+    async def fake_exec(*cmd: str, **kwargs: object) -> _FakeFfmpegProc:
+        args = list(cmd)
+        seen.append(args)
+        rc = 1 if "h264_nvenc" in args else 0
+        return _FakeFfmpegProc(cmd[-1], rc)
+
+    monkeypatch.setattr(ch_routes, "_resolve_active_encoder", fake_resolve_encoder)
+    monkeypatch.setattr(shutil, "which", lambda _name: "ffmpeg")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        chan_id, tpl_id = await _create_template(client, repo, base)
+        res = await client.post(
+            f"/api/v1/channels/{chan_id}/templates/{tpl_id}/render",
+            json={"voice_id": "21m00Tcm4TlvDq8ikWAM", "profile": "FINAL"},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert res.status_code == 200, res.text
+    assert len(seen) == 2
+    assert "h264_nvenc" in seen[0]
+    assert "libx264" in seen[1]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg kurulu değil")
+@pytest.mark.asyncio
+async def test_async_render_job_emits_completed_and_persists_output(
+    render_env: tuple[FastAPI, ChannelRepository, Path], tmp_path: Path
+) -> None:
+    import json
+    import subprocess
+    from services.core.hustler.infrastructure.event_broker import EventBroker
+
+    app, repo, base = render_env
+    broker = EventBroker()
+    app.state.event_broker = broker
+    app.state.running_jobs = {}
+
+    ffmpeg = str(shutil.which("ffmpeg"))
+    a, c = tmp_path / "slot_a.png", tmp_path / "slot_c.mp4"
+    subprocess.run([ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x568:d=1", "-frames:v", "1", str(a)], capture_output=True, check=True)
+    subprocess.run([ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=s=320x568:d=1:r=30", "-pix_fmt", "yuv420p", str(c)], capture_output=True, check=True)
+    slots: list[dict[str, object]] = [
+        {"slot_id": "s1", "label": "#1 Kanca", "media_type": "image", "media_path": str(a), "start_sec": 0.0, "end_sec": 1.0,
+         "layout": "fullscreen", "motionEffect": "zoom_in", "transition": "cut"},
+        {"slot_id": "s2", "label": "#2 Zıtlık", "media_type": "video", "media_path": str(c), "start_sec": 1.0, "end_sec": 2.0,
+         "layout": "fullscreen", "transition": "cut"},
+    ]
+
+    sub = broker.subscribe()
+    handshake = await anext(sub)
+    assert "connected" in handshake
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            chan_id, tpl_id = await _create_template(client, repo, base, slots)
+            res = await client.post(
+                f"/api/v1/channels/{chan_id}/templates/{tpl_id}/render-job",
+                json={"voice_id": "21m00Tcm4TlvDq8ikWAM", "profile": "DRAFT", "mode": "broll"},
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            )
+            assert res.status_code == 202, res.text
+            body = res.json()
+            job_id = str(body["job_id"])
+            assert job_id
+
+            task = app.state.running_jobs.get(job_id)
+            if task is not None:
+                await task
+
+            completed_payload: dict[str, object] | None = None
+            for _ in range(50):
+                raw_evt = await asyncio.wait_for(anext(sub), timeout=5.0)
+                if raw_evt.startswith("data: "):
+                    parsed = json.loads(raw_evt[6:])
+                    if parsed.get("event") == "job_completed":
+                        completed_payload = parsed
+                        break
+
+            assert completed_payload is not None
+            assert completed_payload["job_id"] == job_id
+            out_path = Path(str(body["output_path"]))
+            assert out_path.is_file() and out_path.stat().st_size > 1000
+
+            tpl_res = await client.get(
+                f"/api/v1/channels/{chan_id}/templates",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            )
+            assert tpl_res.status_code == 200
+            matched = [t for t in tpl_res.json()["templates"] if t["id"] == tpl_id]
+            assert matched and matched[0]["rendered_output_path"] == body["output_path"]
+    finally:
+        if isinstance(sub, AsyncGenerator):
+            await sub.aclose()
+
