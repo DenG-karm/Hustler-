@@ -149,7 +149,6 @@ export interface ActiveSessionPayload {
     assets?: AssetsData
     preview?: PreviewData
     render?: RenderData
-    [key: string]: unknown
   }
 }
 
@@ -237,6 +236,7 @@ export interface FlowState {
   deleteChannel: (id: string) => Promise<void>
   selectChannel: (id: string | null) => void
   researchChannelContent: (channelId: string, query: string) => Promise<void>
+  updateChannel: (channelId: string, patch: { name?: string; description?: string }) => Promise<boolean>
   updateChannelSummary: (channelId: string, aiSummary: string) => Promise<void>
   fetchChannelLiveStats: (channelId: string, refresh?: boolean) => Promise<ChannelLiveStats | null>
   selectIdeaFromChannelAndStartFlow: (channelId: string, idea: DiscoveryItem | VideoIdea) => void
@@ -364,6 +364,7 @@ export interface RealVideoItem {
   url: string | null
   view_count: number | null
   duration: number | null
+  channel_name?: string | null
   published_text?: string | null
   days_ago?: number | null
   time_period?: 'month' | 'year' | 'all_time' | null
@@ -472,6 +473,7 @@ export interface ChannelItem {
   created_at: number
   avatar_url?: string
   ai_summary?: string
+  ai_chat_json?: string
   metrics: ChannelMetrics
 }
 

@@ -1,7 +1,11 @@
-from pydantic import BaseModel, Field
-from typing import Any, List
+from pydantic import Field
+from pydantic.dataclasses import dataclass
+from typing import List
 
-class ScriptDoc(BaseModel):
+from services.core.hustler.contracts.base import StrictContractMixin
+
+@dataclass
+class ScriptDoc(StrictContractMixin):
     """
     K-401: Senaryo Şeması (JSON Schema Sözleşmesi)
     LLM'in halüsinasyon görmesini (gevşek Any veya standard dict kullanımını) engelleyen,
@@ -29,6 +33,6 @@ class ScriptDoc(BaseModel):
     )
     
     @classmethod
-    def get_llm_schema(cls) -> dict[str, Any]:
+    def get_llm_schema(cls) -> dict[str, object]:
         """LLM adaptörüne (Gemini/OpenAI) Structured Output olarak verilecek şemayı üretir."""
         return cls.model_json_schema()

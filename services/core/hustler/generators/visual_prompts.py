@@ -1,13 +1,16 @@
 import json
 import structlog
-from typing import Any, List
-from pydantic import BaseModel, Field
+from typing import List
+from pydantic import Field
+from pydantic.dataclasses import dataclass
 
+from services.core.hustler.contracts.base import StrictContractMixin
 from services.core.hustler.infrastructure.llm_port import LLMPort
 
 logger = structlog.get_logger()
 
-class ScenePrompt(BaseModel):
+@dataclass
+class ScenePrompt(StrictContractMixin):
     """
     LLM'in sahneleri analiz edip zorunlu olarak döneceği veri modeli.
     Algoritmik eklemeler (enjeksiyonlar) bu objenin dışında yapılacaktır.
@@ -18,7 +21,8 @@ class ScenePrompt(BaseModel):
         description="Sahnenin sadece görsel betimlemesini içeren İngilizce metin. Asla ek parametre veya metin barındırmamalıdır."
     )
 
-class ScenePromptList(BaseModel):
+@dataclass
+class ScenePromptList(StrictContractMixin):
     prompts: List[ScenePrompt]
 
 class VisualPromptCompiler:
@@ -36,7 +40,7 @@ class VisualPromptCompiler:
     def __init__(self, llm_port: LLMPort):
         self.llm_port = llm_port
 
-    async def compile_prompts(self, scenes: List[str]) -> List[dict[str, Any]]:
+    async def compile_prompts(self, scenes: List[str]) -> List[dict[str, object]]:
         """Türkçe sahneleri alıp donanımlı İngilizce prompt listesi döner."""
         schema = ScenePromptList.model_json_schema()
         

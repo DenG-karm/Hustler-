@@ -1,6 +1,6 @@
 import time
 import json
-from typing import Any, Optional
+from typing import Optional
 
 import structlog
 from services.core.hustler.db import Database
@@ -22,7 +22,7 @@ class YouTubeCache:
             )
         """)
         
-    async def get(self, cache_key: str) -> Optional[dict[str, Any]]:
+    async def get(self, cache_key: str) -> Optional[dict[str, object]]:
         """Süresi dolmamış (TTL) cache verisini getirir."""
         try:
             # ReaderPool üzerinden kilitsiz okuma (WAL)
@@ -48,7 +48,7 @@ class YouTubeCache:
             logger.error("Cache get hatası", error=str(e))
             return None
             
-    async def set(self, cache_key: str, data: dict[str, Any]) -> None:
+    async def set(self, cache_key: str, data: dict[str, object]) -> None:
         """Veriyi M0 WriterQueue üzerinden SQLite'a yazar. (Doğrudan INSERT yoktur, kuyruğa iş eklenir)"""
         data_json = json.dumps(data)
         created_at = time.time()

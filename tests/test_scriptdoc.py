@@ -58,7 +58,12 @@ def test_llm_schema_exposes_required_fields_and_limits() -> None:
     schema = ScriptDoc.get_llm_schema()
 
     assert isinstance(schema, dict)
-    assert set(schema["required"]) == {"hook", "body", "cta", "estimated_duration"}
-    assert schema["properties"]["hook"]["maxLength"] == 150
-    assert schema["properties"]["cta"]["maxLength"] == 100
-    assert schema["properties"]["body"]["minItems"] == 1
+    req = schema["required"]
+    assert isinstance(req, list)
+    assert set(req) == {"hook", "body", "cta", "estimated_duration"}
+    props = schema["properties"]
+    assert isinstance(props, dict)
+    hook_p, cta_p, body_p = props["hook"], props["cta"], props["body"]
+    assert isinstance(hook_p, dict) and hook_p["maxLength"] == 150
+    assert isinstance(cta_p, dict) and cta_p["maxLength"] == 100
+    assert isinstance(body_p, dict) and body_p["minItems"] == 1

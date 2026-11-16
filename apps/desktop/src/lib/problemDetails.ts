@@ -41,20 +41,38 @@ export function parseProblemDetails(error: unknown): UIError {
 
   // 1. Zaten ProblemDetails JSON formatında mı?
   if (typeof error === 'object' && error !== null) {
-    const obj = error as any
+    const obj = error as Record<string, unknown>
+    const rawBody = typeof obj.body === 'object' && obj.body !== null ? (obj.body as Record<string, unknown>) : null
+    const src = rawBody && typeof rawBody.type === 'string' ? rawBody : typeof obj.type === 'string' ? obj : null
 
-    // Eğer IPC proxy yanıtıysa { status, body: { type, title, ... } }
-    const problem: ProblemDetails = obj.body && typeof obj.body === 'object' && 'type' in obj.body
-      ? obj.body
-      : 'type' in obj
-      ? obj
-      : {
-          type: 'https://hustler.local/errors/unknown',
-          title: obj.title || obj.message || 'Beklenmeyen Sistem Hatası',
-          status: typeof obj.status === 'number' ? obj.status : 500,
-          detail: obj.detail || obj.message || 'İşlem gerçekleştirilirken bir hata oluştu.',
-          code: obj.code || (obj.status ? `ERR_${obj.status}` : 'INTERNAL_ERROR'),
-        }
+    const statusVal = typeof (src?.status ?? obj.status) === 'number' ? Number(src?.status ?? obj.status) : 500
+    const titleVal = typeof (src?.title ?? obj.title) === 'string'
+      ? String(src?.title ?? obj.title)
+      : typeof obj.message === 'string'
+      ? obj.message
+      : 'Beklenmeyen Sistem Hatası'
+    const detailVal = typeof (src?.detail ?? obj.detail) === 'string'
+      ? String(src?.detail ?? obj.detail)
+      : typeof obj.message === 'string'
+      ? obj.message
+      : 'İşlem gerçekleştirilirken bir hata oluştu.'
+    const codeVal = typeof (src?.code ?? obj.code) === 'string'
+      ? String(src?.code ?? obj.code)
+      : typeof obj.status === 'number'
+      ? `ERR_${obj.status}`
+      : 'INTERNAL_ERROR'
+
+    const problem: ProblemDetails = {
+      type: typeof src?.type === 'string' ? src.type : 'https://hustler.local/errors/unknown',
+      title: titleVal,
+      status: statusVal,
+      detail: detailVal,
+      instance: typeof (src?.instance ?? obj.instance) === 'string' ? String(src?.instance ?? obj.instance) : undefined,
+      code: codeVal,
+      invalid_params: Array.isArray(src?.invalid_params)
+        ? (src.invalid_params as Array<{ name: string; reason: string }>)
+        : undefined,
+    }
 
     return mapToUIError(problem, errorId, timestamp)
   }

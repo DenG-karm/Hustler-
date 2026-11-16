@@ -83,11 +83,18 @@ export function buildClipboardPrompt(snapshot: FlowSnapshot): string {
 }
 
 /**
+ * Saf Rust Win32 pano komutu üzerinden metni işletim sistemi panosuna kopyalar.
+ */
+export async function copyTextNative(text: string): Promise<void> {
+  await secureInvoke('copy_text_native', { text })
+}
+
+/**
  * Tauri native clipboard invoke çağrısı.
- * navigator.clipboard KULLANILMAZ — Tauri Rust IPC üzerinden pano yazılır.
+ * navigator.clipboard KULLANILMAZ — Rust Win32 panosu üzerinden yazılır.
  */
 export async function clipboardWrite(text: string): Promise<void> {
-  await secureInvoke('plugin:clipboard|write_text', { text })
+  await copyTextNative(text)
 }
 
 /**

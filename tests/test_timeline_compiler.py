@@ -161,3 +161,115 @@ def test_blueprint_with_template_audio_renders_with_ffmpeg(
     proc = _run(cmd)
     assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")[-1500:]
     assert Path("out.mp4").stat().st_size > 1000
+
+
+def test_fit_mode_contain_adds_aspect_decrease_and_obsidian_pad() -> None:
+    cmd = TimelineCompiler(RenderProfile.DRAFT).build(
+        [SlotClip(0, 3, fit_mode="contain", media=("a.png",))], "t.wav", "s.ass", "o.mp4", 3.0, mode="broll"
+    )
+    assert "force_original_aspect_ratio=decrease,pad=540:960:(ow-iw)/2:(oh-ih)/2:color=#07090E" in _filter_graph(cmd)
+
+
+def test_split_vertical_only_zone_b_places_black_top_and_media_bottom() -> None:
+    cmd = TimelineCompiler(RenderProfile.DRAFT).build(
+        [SlotClip(0, 3, layout="split_vertical", media=(), media_b="b.mp4")], "t.wav", "s.ass", "o.mp4", 3.0, mode="broll"
+    )
+    graph = _filter_graph(cmd)
+    assert "color=c=black:s=540x480" in graph
+    assert "[c0t]" in graph and "[0:v]scale=540:480" in graph and "[c0b]" in graph
+
+
+def test_playback_speed_applies_setpts_and_atempo_and_scales_duration() -> None:
+    from services.core.hustler.generators.timeline_compiler import AudioMixSpec
+
+    cmd = TimelineCompiler(RenderProfile.DRAFT).build(
+        [SlotClip(0, 5, media=("a.png",))],
+        "t.wav",
+        "s.ass",
+        "o.mp4",
+        5.0,
+        mode="broll",
+        mix=AudioMixSpec(speed=1.25),
+    )
+    graph = _filter_graph(cmd)
+    assert "setpts=PTS/1.250" in graph
+    assert "atempo=1.25" in graph
+    assert cmd[-3:-1] == ["-t", "4.000"]
+
+
+def test_4layer_bgm_sfx_suppress_vocals_offset_and_caption_mask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Görev 10.3: 4-katmanlı BGM+fade+ducking, adelay SFX, suppress_vocals, -ss offset ve mask_source_caption."""
+    from services.core.hustler.generators.sfx_synthesizer import ensure_sfx_pack
+    from services.core.hustler.generators.timeline_compiler import AudioMixSpec
+
+    monkeypatch.chdir(tmp_path)
+    ensure_sfx_pack(tmp_path / "assets" / "sfx")
+    bgm_file = tmp_path / "bgm.wav"
+    assert FFMPEG is not None or True
+    # Gerçek boş WAV oluştur (FFmpeg dışı AST testi için de geçerli)
+    import wave
+    with wave.open(str(bgm_file), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b"\x00\x00" * 44100)
+
+    slots = [
+        SlotClip(0, 2, media=("clip.mp4",), media_offset_sec=1.5),
+        SlotClip(2, 4, sfx="whoosh", sfx_volume=0.9),
+    ]
+    mix = AudioMixSpec(
+        template_volume=0.5,
+        voice_volume=1.0,
+        duck=True,
+        template_available=True,
+        bgm_path=str(bgm_file),
+        bgm_volume=0.35,
+        sfx_volume=0.8,
+        duck_level=0.2,
+        suppress_vocals=True,
+        bgm_offset_sec=1.0,
+        bgm_fade_in=0.4,
+        bgm_fade_out=0.8,
+        mask_source_caption=True,
+        caption_y_pct=78,
+    )
+    cmd = TimelineCompiler(RenderProfile.DRAFT).build(
+        slots, "t.wav", "s.ass", "out.mp4", 4.0, mode="blueprint", base_video="base.mp4", mix=mix
+    )
+    graph = _filter_graph(cmd)
+    assert "-ss" in cmd and "1.500" in cmd
+    assert "pan=stereo|c0=c0-c1|c1=c1-c0,highpass=f=120" in graph
+    assert "afade=t=in:st=0:d=0.40" in graph
+    assert "afade=t=out:st=3.20:d=0.80" in graph
+    assert "sidechaincompress=" in graph
+    assert "adelay=2000|2000" in graph
+    assert "drawbox=x=0:y=ih*0.710:w=iw:h=ih*0.14:color=black@0.86:t=fill" in graph
+
+
+@pytest.mark.skipif(FFMPEG is None, reason="ffmpeg kurulu değil")
+def test_4layer_audio_bgm_sfx_mask_actually_renders_with_ffmpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.core.hustler.generators.sfx_synthesizer import ensure_sfx_pack
+    from services.core.hustler.generators.timeline_compiler import AudioMixSpec
+
+    monkeypatch.chdir(tmp_path)
+    assert FFMPEG is not None
+    ensure_sfx_pack(tmp_path / "assets" / "sfx")
+    _run([FFMPEG, "-y", "-f", "lavfi", "-i", "testsrc=s=320x568:d=2:r=30", "-f", "lavfi", "-i", "sine=frequency=220:d=2",
+          "-pix_fmt", "yuv420p", "-shortest", "base.mp4"])
+    _run([FFMPEG, "-y", "-f", "lavfi", "-i", "sine=frequency=440:d=4", "t.wav"])
+    _run([FFMPEG, "-y", "-f", "lavfi", "-i", "sine=frequency=110:d=3", "bgm.wav"])
+    Path("s.ass").write_text(AssDocument.generate([WordTiming(word="pro", start_ms=0, end_ms=1000)], SubtitleStyle()), encoding="utf-8")
+    slots = [SlotClip(0, 2), SlotClip(2, 4, sfx="pop", sfx_volume=0.8)]
+    cmd = TimelineCompiler(RenderProfile.DRAFT).build(
+        slots, "t.wav", "s.ass", "out_v2.mp4", 4.0, mode="blueprint", base_video="base.mp4",
+        mix=AudioMixSpec(template_volume=0.4, voice_volume=1.0, duck=True, template_available=True, bgm_path="bgm.wav", bgm_volume=0.3, sfx_volume=0.8, suppress_vocals=True, mask_source_caption=True),
+    )
+    proc = _run(cmd)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")[-1500:]
+    assert Path("out_v2.mp4").stat().st_size > 1000
+

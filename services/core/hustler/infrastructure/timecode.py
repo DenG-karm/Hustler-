@@ -1,4 +1,3 @@
-from typing import Any
 import structlog
 
 logger = structlog.get_logger()
@@ -29,7 +28,7 @@ class SceneSynchronizer:
     eşleştirir. Video ile sesin kaymasını engellemek için Artık Yönetimi (Drift Prevention) uygular.
     """
     @staticmethod
-    def sync_scenes(total_audio_ms: int, scene_count: int) -> list[dict[str, Any]]:
+    def sync_scenes(total_audio_ms: int, scene_count: int) -> list[dict[str, int]]:
         """
         Toplam sesi sahnelere eşit böler.
         Bölme işleminden artan küsuratlı kareleri (remainder) yok etmek yerine

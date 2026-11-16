@@ -46,7 +46,7 @@ async def test_search_paginates_and_sends_key_and_params() -> None:
     client = _client(handler)
     items = [i async for i in client.search_shorts("kedi", max_results=5)]
 
-    assert [i["id"]["videoId"] for i in items] == ["v0", "v1", "v2", "v3", "v4"]
+    assert [id_obj["videoId"] for i in items if isinstance((id_obj := i.get("id")), dict)] == ["v0", "v1", "v2", "v3", "v4"]
     assert len(seen) == 2
     assert seen[0].url.params["key"] == "KEY"
     assert seen[0].url.params["q"] == "kedi"

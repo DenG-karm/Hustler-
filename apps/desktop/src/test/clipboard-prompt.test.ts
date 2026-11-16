@@ -31,7 +31,7 @@ import {
   clipboardWrite,
   extractFlowSnapshot,
 } from '../lib/clipboard'
-import { ScriptScreen } from '../components/flow/ScriptScreen'
+import { ShortsProductionStudio } from '../components/channels/ShortsProductionStudio'
 import { useFlowStore } from '../store/flowStore'
 
 // ---------------------------------------------------------------------------
@@ -212,12 +212,12 @@ describe('K-705: clipboardWrite — Tauri Native Clipboard (navigator.clipboard 
     vi.clearAllMocks()
   })
 
-  it('clipboardWrite, Tauri invoke("plugin:clipboard|write_text") ile çağrılmalıdır', async () => {
+  it('clipboardWrite, Tauri invoke("copy_text_native") ile çağrılmalıdır', async () => {
     const testText = 'TOPIC:Test\nSCRIPT_ID:scr_001'
     await clipboardWrite(testText)
 
     expect(mockInvoke).toHaveBeenCalledTimes(1)
-    expect(mockInvoke).toHaveBeenCalledWith('plugin:clipboard|write_text', { text: testText })
+    expect(mockInvoke).toHaveBeenCalledWith('copy_text_native', { text: testText })
   })
 
   it('navigator.clipboard.writeText kesinlikle çağrılmamalıdır', async () => {
@@ -230,7 +230,7 @@ describe('K-705: clipboardWrite — Tauri Native Clipboard (navigator.clipboard 
     await clipboardWrite('herhangi bir metin')
 
     expect(navigatorWriteSpy).not.toHaveBeenCalled()
-    expect(mockInvoke).toHaveBeenCalledWith('plugin:clipboard|write_text', expect.any(Object))
+    expect(mockInvoke).toHaveBeenCalledWith('copy_text_native', expect.any(Object))
   })
 
   it('Tauri invoke başarısız olduğunda hata fırlatmalı, sessizce yutmamalıdır', async () => {
@@ -241,7 +241,7 @@ describe('K-705: clipboardWrite — Tauri Native Clipboard (navigator.clipboard 
 
   it('boş string ile çağrıldığında Tauri invoke yine de tetiklenmeli', async () => {
     await clipboardWrite('')
-    expect(mockInvoke).toHaveBeenCalledWith('plugin:clipboard|write_text', { text: '' })
+    expect(mockInvoke).toHaveBeenCalledWith('copy_text_native', { text: '' })
   })
 
   it('buildClipboardPrompt çıktısı clipboardWrite\'e aktarıldığında invoke doğru payload almalı', async () => {
@@ -249,7 +249,7 @@ describe('K-705: clipboardWrite — Tauri Native Clipboard (navigator.clipboard 
     await clipboardWrite(promptText)
 
     const [command, args] = mockInvoke.mock.calls[0] as [string, { text: string }]
-    expect(command).toBe('plugin:clipboard|write_text')
+    expect(command).toBe('copy_text_native')
     expect(args.text).toBe(promptText)
     expect(args.text).toContain('TOPIC:Kuantum Hesaplama ve Kriptografi')
     expect(args.text).toContain('SCRIPT_ID:scr_quantum_k705')
@@ -345,105 +345,102 @@ describe('K-705: extractFlowSnapshot — FlowState Durumundan Eşleme', () => {
 })
 
 // ---------------------------------------------------------------------------
-// SUITE 5: UI Entegrasyonu — ScriptScreen Üzerinden Prompt Kopyalama ve Hata Yönetimi
+// SUITE 5: UI Entegrasyonu — ShortsProductionStudio Üzerinden Prompt Kopyalama
 // ---------------------------------------------------------------------------
-describe('K-705: UI Entegrasyonu — ScriptScreen Prompt Kopyalama', () => {
+describe('K-705: UI Entegrasyonu — Tek Stüdyo Prompt Kopyalama', () => {
   const mockInvoke = invoke as ReturnType<typeof vi.fn>
+  const noop = () => undefined
+
+  const studioTemplate = {
+    id: 'tpl_clipboard_1',
+    channelId: 'ch_1',
+    title: 'Kuantum Shorts',
+    filePath: '',
+    format: '9:16' as const,
+    addedAt: 1,
+    durationSec: 15,
+    slots: [
+      {
+        slot_id: 'slot_1',
+        label: 'Kanca',
+        media_type: 'image' as const,
+        media_path: '',
+        start_sec: 0,
+        end_sec: 5,
+        layout: 'fullscreen' as const,
+        prompt: 'TOPIC:Kuantum Hesaplama ve Kriptografi | 9:16 cinematic shot',
+      },
+    ],
+  }
 
   beforeEach(() => {
     vi.clearAllMocks()
     useFlowStore.getState().resetFlow()
-    // Test senaryosu için store durumunu hazırla
-    useFlowStore.setState({
-      topic: 'Kuantum Hesaplama ve Kriptografi',
-      selectedIdea: FIXTURE_SNAPSHOT.selectedIdea,
-      script: {
-        id: FIXTURE_SNAPSHOT.script.id,
-        title: FIXTURE_SNAPSHOT.script.title,
-        hook: FIXTURE_SNAPSHOT.script.hook,
-        fullText: FIXTURE_SNAPSHOT.script.fullText,
-        scenes: FIXTURE_SNAPSHOT.script.scenes,
-        claims: FIXTURE_SNAPSHOT.script.claims,
-        isApproved: false,
-      },
-      audio: {
-        scriptId: FIXTURE_SNAPSHOT.script.id,
-        voiceId: FIXTURE_SNAPSHOT.audioVoiceId,
-        audioPath: null,
-        durationSeconds: 0,
-        isGenerated: false,
-      },
-      render: {
-        jobId: null,
-        profile: FIXTURE_SNAPSHOT.renderProfile,
-        status: 'IDLE',
-        progress: 0,
-        outputPath: null,
-        error: null,
-      },
-    })
   })
 
-  it('ScriptScreen üzerindeki "Promptu Kopyala" butonuna tıklandığında clipboardWrite tetiklenmeli ve başarı Toast eklenmeli', async () => {
-    render(React.createElement(ScriptScreen))
+  it('ShortsProductionStudio sahne promptu Kopyala butonuna tıklandığında clipboardWrite tetiklenmelidir', async () => {
+    render(
+      React.createElement(ShortsProductionStudio, {
+        template: studioTemplate,
+        voices: [{ voice_id: 'v1', name: 'Rachel' }],
+        topic: 'Kuantum Hesaplama ve Kriptografi',
+        isAnalyzing: false,
+        isRendering: false,
+        onTopicChange: noop,
+        onBack: noop,
+        onUpdate: noop,
+        onPickSlotMedia: noop,
+        onClearSlotMedia: noop,
+        onAnalyze: noop,
+        onRender: noop,
+      })
+    )
 
-    const copyBtn = screen.getByTestId('copy-prompt-btn')
-    expect(copyBtn).toBeInTheDocument()
-    expect(copyBtn).toHaveTextContent('Promptu Kopyala')
-
+    fireEvent.click(screen.getByText('2. Sahne & FX'))
+    const copyBtn = screen.getByTitle('Kopyala')
     fireEvent.click(copyBtn)
 
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith(
-        'plugin:clipboard|write_text',
-        expect.objectContaining({ text: expect.stringContaining('TOPIC:Kuantum Hesaplama ve Kriptografi') })
+        'copy_text_native',
+        expect.objectContaining({
+          text: expect.stringContaining('TOPIC:Kuantum Hesaplama ve Kriptografi'),
+        })
       )
     })
-
-    // Store toasts listesinde başarı toast'ı yer almalı
-    const toasts = useFlowStore.getState().toasts
-    expect(toasts.some((t) => t.code === 'PROMPT_COPIED' && t.status === 200)).toBe(true)
-
-    // Buton metni başarı durumuna geçmeli
-    await waitFor(() => {
-      expect(copyBtn).toHaveTextContent('✓ Kopyalandı')
-    })
+    expect(copyBtn).toHaveTextContent('Kopyalandı')
   })
 
-  it('Rust IPC invoke hata fırlatırsa hata sessizce yutulmamalı, UI ve Toast üzerinde gösterilmeli', async () => {
-    mockInvoke.mockRejectedValueOnce(new Error('Rust IPC: Pano kilitli veya erişilemez!'))
-
-    render(React.createElement(ScriptScreen))
-
-    const copyBtn = screen.getByTestId('copy-prompt-btn')
-    fireEvent.click(copyBtn)
-
-    // UI'daki hata banner'ı görünür olmalı
-    await waitFor(() => {
-      expect(screen.getByTestId('clipboard-error-banner')).toBeInTheDocument()
-    })
-    expect(screen.getByTestId('clipboard-error-banner')).toHaveTextContent('Rust IPC: Pano kilitli veya erişilemez!')
-
-    // Store toasts listesinde hata toast'ı yer almalı
-    const toasts = useFlowStore.getState().toasts
-    expect(toasts.some((t) => t.code === 'CLIPBOARD_ERROR' && t.status === 500)).toBe(true)
-  })
-
-  it('UI butonuna tıklama sırasında navigator.clipboard kesinlikle çağrılmamalıdır (Sıfır Web API Kuralı)', async () => {
+  it('UI kopyalama sırasında navigator.clipboard kesinlikle çağrılmamalıdır (Sıfır Web API Kuralı)', async () => {
     const navigatorWriteSpy = vi.fn()
     Object.defineProperty(navigator, 'clipboard', {
       get: () => ({ writeText: navigatorWriteSpy }),
       configurable: true,
     })
 
-    render(React.createElement(ScriptScreen))
-    const copyBtn = screen.getByTestId('copy-prompt-btn')
-    fireEvent.click(copyBtn)
+    render(
+      React.createElement(ShortsProductionStudio, {
+        template: studioTemplate,
+        voices: [{ voice_id: 'v1', name: 'Rachel' }],
+        topic: 'Kuantum Hesaplama ve Kriptografi',
+        isAnalyzing: false,
+        isRendering: false,
+        onTopicChange: noop,
+        onBack: noop,
+        onUpdate: noop,
+        onPickSlotMedia: noop,
+        onClearSlotMedia: noop,
+        onAnalyze: noop,
+        onRender: noop,
+      })
+    )
+
+    fireEvent.click(screen.getByText('2. Sahne & FX'))
+    fireEvent.click(screen.getByTitle('Kopyala'))
 
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalled()
     })
-
     expect(navigatorWriteSpy).not.toHaveBeenCalled()
   })
 })

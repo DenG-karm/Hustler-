@@ -3,6 +3,7 @@ import { useFlowStore } from '../store/flowStore'
 import { setIpcClient, type FlowIpcClient, type ChannelItem } from '../lib/ipc'
 import type { DiscoveryItem } from '../store/flowTypes'
 import { deriveGlobalViralPrototypes } from '../components/channels/globalPrototypes'
+import { filterVideosByTimeRange, inferVideoDaysAgo } from '../components/channels/channelMetadata'
 
 describe('Zustand Channel Slice ve Akış Köprüsü Testleri', () => {
   const mockChannels: ChannelItem[] = [
@@ -125,8 +126,8 @@ describe('Zustand Channel Slice ve Akış Köprüsü Testleri', () => {
     // 2. Aktif üretim adımı SCRIPT yapıldı
     expect(state.currentStep).toBe('SCRIPT')
 
-    // 3. Ana navigasyon Kanallar\'dan Akış Stüdyosu\'na (pipeline) geçirildi
-    expect(state.activeView).toBe('pipeline')
+    // 3. Ana navigasyon Tek Stüdyo çalışma alanına (channels) yönlendirilir
+    expect(state.activeView).toBe('channels')
 
     // 4. generateScriptForIdea tetiklendi ve channel_id ile çağrıldı
     expect(mockClient.generateScript).toHaveBeenCalledWith(
@@ -203,5 +204,95 @@ describe('Zustand Channel Slice ve Akış Köprüsü Testleri', () => {
     expect(realProtos[0].globalViewsFormatted).toBe('120.0K İzlenme')
     expect(realProtos[1].id).toBe('v_real_1')
     expect(realProtos[1].globalViewsFormatted).toBe('45.0K İzlenme')
+  })
+
+  it('deriveGlobalViralPrototypes liveStats.shorts öğesinde published_text yokken sabit Kanal yerine gerçek kanal adını döndürmelidir', () => {
+    const protos = deriveGlobalViralPrototypes('Fallback Kanal', 'Bilim', 'https://youtube.com/@bilim', [], {
+      channel_id: 'chn_102',
+      channel_name: 'Bilim Akademi',
+      channel_url: 'https://youtube.com/@bilim',
+      avatar_url: null,
+      description: 'Bilim',
+      subscribers: 25000,
+      subscribers_formatted: '25.0K',
+      videos: [],
+      shorts: [
+        {
+          id: 'sh_1',
+          type: 'short',
+          title: 'Kuantum Kısa Video',
+          url: 'https://www.youtube.com/shorts/sh_1',
+          view_count: 85000,
+          duration: 41,
+          channel_name: 'Kuantum Rehberi',
+          published_text: null,
+        },
+        {
+          id: 'sh_2',
+          type: 'short',
+          title: 'Kara Delik Shorts',
+          url: 'https://www.youtube.com/shorts/sh_2',
+          view_count: 42000,
+          duration: 35,
+          published_text: null,
+        },
+      ],
+      total_fetched_videos: 0,
+      total_fetched_shorts: 2,
+      avg_views_sample: 63500,
+      avg_views_formatted: '63.5K',
+      is_live: true,
+      fetched_at: Date.now(),
+    })
+
+    expect(protos).toHaveLength(2)
+    expect(protos[0].sourceChannelName).toBe('Kuantum Rehberi')
+    expect(protos[0].retentionBadge).toBe('Kuantum Rehberi')
+    expect(protos[1].sourceChannelName).toBe('Bilim Akademi')
+    expect(protos[1].retentionBadge).toBe('Bilim Akademi')
+    expect(protos.every((p) => p.sourceChannelName !== 'Kanal')).toBe(true)
+  })
+
+  it('updateChannelSummary localStorage yerine PATCH /api/v1/channels/:id ile SQLite kalıcılığı sağlamalıdır', async () => {
+    const getSpy = vi.spyOn(Storage.prototype, 'getItem')
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem')
+    useFlowStore.setState({ channels: mockChannels })
+
+    await useFlowStore.getState().updateChannelSummary('chn_101', 'Yeni SQLite AI özeti')
+
+    expect(mockClient.proxyRequest).toHaveBeenCalledWith(
+      'PATCH',
+      '/api/v1/channels/chn_101',
+      { ai_summary: 'Yeni SQLite AI özeti' }
+    )
+    expect(useFlowStore.getState().channels[0].ai_summary).toBe('Yeni SQLite AI özeti')
+    expect(getSpy).not.toHaveBeenCalled()
+    expect(setSpy).not.toHaveBeenCalled()
+    getSpy.mockRestore()
+    setSpy.mockRestore()
+  })
+
+  it('filterVideosByTimeRange Son 1 Ay, Son 1 Yıl ve Tümü filtrelerini days_ago ve published_text üzerinden doğru uygular', () => {
+    const sample = [
+      { id: 'v_week', type: 'short' as const, title: 'Yeni', url: null, view_count: 1000, duration: 30, published_text: '2 weeks ago' },
+      { id: 'v_halfyear', type: 'video' as const, title: 'Orta', url: null, view_count: 2000, duration: 120, days_ago: 150, published_text: '5 ay önce' },
+      { id: 'v_old', type: 'video' as const, title: 'Eski', url: null, view_count: 3000, duration: 180, published_text: '2 yıl önce' },
+    ]
+    expect(inferVideoDaysAgo(sample[0])).toBe(14)
+    expect(filterVideosByTimeRange(sample, '1_month').map((x) => x.id)).toEqual(['v_week'])
+    expect(filterVideosByTimeRange(sample, '1_year').map((x) => x.id)).toEqual(['v_week', 'v_halfyear'])
+    expect(filterVideosByTimeRange(sample, 'all').map((x) => x.id)).toEqual(['v_week', 'v_halfyear', 'v_old'])
+  })
+
+  it('updateChannel kanal açıklamasını PATCH /api/v1/channels/:id ile güncelleyip storea yazmalıdır', async () => {
+    useFlowStore.setState({ channels: mockChannels })
+    const ok = await useFlowStore.getState().updateChannel('chn_101', { description: 'Yeni gerçek kanal açıklaması' })
+    expect(ok).toBe(true)
+    expect(mockClient.proxyRequest).toHaveBeenCalledWith(
+      'PATCH',
+      '/api/v1/channels/chn_101',
+      { description: 'Yeni gerçek kanal açıklaması' }
+    )
+    expect(useFlowStore.getState().channels[0].description).toBe('Yeni gerçek kanal açıklaması')
   })
 })

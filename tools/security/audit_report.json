@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-11-13T14:52:59.035555+00:00",
+  "timestamp": "2026-11-16T13:30:31.887816+00:00",
   "gate_passed": true,
   "open_issues": 0,
   "license_violations": 0,
@@ -15,6 +15,10 @@
         "errors": []
       },
       "Sidecar Loopback İzolasyonu": {
+        "passed": true,
+        "errors": []
+      },
+      "Frontend Tip Kontratları": {
         "passed": true,
         "errors": []
       }

@@ -4,7 +4,7 @@ import contextlib
 import os
 import subprocess
 import sys
-from typing import AsyncGenerator, List, Optional, Any
+from typing import AsyncGenerator, List, Optional
 from dataclasses import dataclass
 import structlog
 
@@ -176,7 +176,9 @@ class FFmpegRunner:
         """Stdout borusundan satırları okur ve ayrıştırılan ilerlemeyi kuyruğa atar."""
         try:
             while True:
-                line_bytes = await proc.stdout.readline()  # type: ignore[union-attr]
+                if proc.stdout is None:
+                    break
+                line_bytes = await proc.stdout.readline()
                 if not line_bytes:
                     break
                 line = line_bytes.decode('utf-8', errors='ignore').strip()
@@ -196,7 +198,9 @@ class FFmpegRunner:
         """Stderr borusundan satırları okur ve tampona yazar."""
         try:
             while True:
-                line_bytes = await proc.stderr.readline()  # type: ignore[union-attr]
+                if proc.stderr is None:
+                    break
+                line_bytes = await proc.stderr.readline()
                 if not line_bytes:
                     break
                 line = line_bytes.decode('utf-8', errors='ignore').strip()
@@ -282,7 +286,7 @@ class FFmpegRunner:
         part_path: str,
         output_path: str,
         stderr_buffer: collections.deque[str],
-    ) -> AsyncGenerator[Any, None]:
+    ) -> AsyncGenerator[RenderProgress | RenderComplete, None]:
         """Süreç dönüş kodunu ve atomik dosya yer değiştirmesini yönetir."""
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(proc.wait(), timeout=1.0)
@@ -320,7 +324,7 @@ class FFmpegRunner:
             raise getattr(e, "exceptions")[0]
         raise e
 
-    async def run(self, cmd: List[str], output_path: str) -> AsyncGenerator[Any, None]:
+    async def run(self, cmd: List[str], output_path: str) -> AsyncGenerator[RenderProgress | RenderComplete, None]:
         cmd_prepared, part_path, creationflags = self._prepare_command(cmd, output_path)
 
         async with self.cpu_budget:

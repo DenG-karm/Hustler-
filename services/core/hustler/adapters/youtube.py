@@ -1,5 +1,5 @@
 import httpx
-from typing import Optional, AsyncGenerator, Any
+from typing import Optional, AsyncGenerator
 from tenacity import (
     AsyncRetrying,
     retry_if_exception,
@@ -37,7 +37,7 @@ class YouTubeClient:
         if self._client:
             await self._client.aclose()
 
-    async def _fetch_with_retry(self, method: str, url: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _fetch_with_retry(self, method: str, url: str, params: dict[str, object]) -> dict[str, object]:
         """Cache denetimli ve Tenacity backoff mekanizmalı API Çağrısı"""
         
         # 1. Önbellek kontrolü
@@ -49,7 +49,10 @@ class YouTubeClient:
                 return cached_data
 
         # 2. Ağ İsteği Hazırlığı
-        req_params = params.copy()
+        req_params: dict[str, str | int | float | bool | None] = {
+            k: v if isinstance(v, (str, int, float, bool)) or v is None else str(v)
+            for k, v in params.items()
+        }
         req_params["key"] = self.api_key
         
         async for attempt in AsyncRetrying(
@@ -64,7 +67,8 @@ class YouTubeClient:
                     
                 response = await self._client.request(method, url, params=req_params)
                 response.raise_for_status()
-                data = response.json()
+                raw_data = response.json()
+                data = dict(raw_data) if isinstance(raw_data, dict) else {}
                 
                 # Kota tüketimi güncellemesi
                 if "search" in url:
@@ -78,14 +82,14 @@ class YouTubeClient:
                 if self.cache:
                     await self.cache.set(cache_key, data)
                     
-                return dict(data) if isinstance(data, dict) else {}
+                return data
         
         raise RuntimeError("Tenacity beklenmedik şekilde sonlandı.")
 
-    async def search_shorts(self, topic: str, max_results: int = 40) -> AsyncGenerator[dict[str, Any], None]:
+    async def search_shorts(self, topic: str, max_results: int = 40) -> AsyncGenerator[dict[str, object], None]:
         """Arama için sayfalama (pagination) mantığı. Shorts'ları sayfa sayfa yield eder."""
         url = f"{self.base_url}/search"
-        params: dict[str, Any] = {
+        params: dict[str, object] = {
             "part": "snippet",
             "type": "video",
             "videoDuration": "short",
@@ -98,7 +102,8 @@ class YouTubeClient:
             params["maxResults"] = min(max_results - fetched, 50)
             
             data = await self._fetch_with_retry("GET", url, params)
-            items = data.get("items", [])
+            raw_items = data.get("items", [])
+            items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
             
             for item in items:
                 yield item
@@ -111,19 +116,21 @@ class YouTubeClient:
                 break
             params["pageToken"] = next_token
 
-    async def get_videos_details(self, video_ids: list[str]) -> list[dict[str, Any]]:
+    async def get_videos_details(self, video_ids: list[str]) -> list[dict[str, object]]:
         """Detay end-pointi (50'şerli batching ile sayfalama mantığı)."""
         url = f"{self.base_url}/videos"
-        results = []
+        results: list[dict[str, object]] = []
         batch_size = 50
         
         for i in range(0, len(video_ids), batch_size):
             batch = video_ids[i:i + batch_size]
-            params = {
+            params: dict[str, object] = {
                 "part": "snippet,contentDetails,statistics",
                 "id": ",".join(batch)
             }
             data = await self._fetch_with_retry("GET", url, params)
-            results.extend(data.get("items", []))
+            raw_items = data.get("items", [])
+            if isinstance(raw_items, list):
+                results.extend(it for it in raw_items if isinstance(it, dict))
             
         return results

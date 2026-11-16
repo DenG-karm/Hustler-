@@ -1,6 +1,6 @@
 import asyncio
 import structlog
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Optional
 
 from services.core.hustler.infrastructure.llm_port import LLMPort
 from services.core.hustler.infrastructure.inference import InferencePort
@@ -20,7 +20,7 @@ class MapBExecutor:
         # Ağır I/O, donanım (CPU) kısıtlaması olmadığı için Semaphore(5) ile paralelleştirildi.
         self.api_semaphore = asyncio.Semaphore(5)
 
-    async def _process_single(self, video_id: str, transcript: str, use_local_model: bool = False) -> Dict[str, Any]:
+    async def _process_single(self, video_id: str, transcript: str, use_local_model: bool = False) -> Dict[str, object]:
         """Tek bir videonun Map B (LLM/Yerel) analizini yapar."""
 
         if use_local_model:
@@ -41,7 +41,7 @@ class MapBExecutor:
                 res = await self.llm_port.generate_text(f"Bu metinden kancayı çıkar: {transcript}")
                 return {"video_id": video_id, "result": res.text, "mode": "api_llm"}
 
-    async def execute_batch(self, videos: List[Dict[str, str]], use_local_model: bool = False) -> List[Dict[str, Any]]:
+    async def execute_batch(self, videos: List[Dict[str, str]], use_local_model: bool = False) -> List[Dict[str, object]]:
         """
         Gelen video listesini batch halinde işler.
         return_exceptions=True sayesinde Kısmi Başarısızlık İzolasyonu (Partial Failure Isolation) sağlar.
@@ -53,7 +53,7 @@ class MapBExecutor:
         # Asla çökmez, hatalar da listenin içine Exception objesi olarak düşer
         results = await asyncio.gather(*tasks, return_exceptions=True)
         
-        final_output = []
+        final_output: List[Dict[str, object]] = []
         for v, result in zip(videos, results):
             if isinstance(result, BaseException):
                 logger.error("map_b_partial_failure", video_id=v["video_id"], error=str(result))

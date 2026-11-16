@@ -129,6 +129,7 @@ pub mod ipc {
         let mut builder = match method.to_uppercase().as_str() {
             "GET" => state.client.get(&url),
             "POST" => state.client.post(&url),
+            "PATCH" => state.client.patch(&url),
             "DELETE" => state.client.delete(&url),
             m => return Err(format!("Unsupported method: {m}")),
         }
@@ -306,6 +307,394 @@ pub mod ipc {
         let fmt = format.unwrap_or_else(|| "json".to_string());
         let route = format!("/api/v1/diagnostics/export?format={}", fmt);
         execute_sidecar_call(&state, "POST", &route, None).await
+    }
+
+    #[tauri::command]
+    pub async fn pick_media_file(extensions: Vec<String>) -> Result<Option<String>, String> {
+        tokio::task::spawn_blocking(move || win_pick_file(&extensions))
+            .await
+            .map_err(|e| format!("Dosya seçici görevi başarısız: {e}"))?
+    }
+
+    #[tauri::command]
+    pub async fn save_output_file(
+        source_path: String,
+        suggested_name: String,
+        app: tauri::AppHandle,
+    ) -> Result<Option<String>, String> {
+        let base_dir = resolve_runtime_data_dir(&app).ok();
+        let src = resolve_existing_source(&source_path, base_dir.as_deref())?;
+        let name = if suggested_name.trim().is_empty() {
+            src.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("shorts.mp4")
+                .to_string()
+        } else {
+            suggested_name
+        };
+        let picked = tokio::task::spawn_blocking(move || win_save_file(&name))
+            .await
+            .map_err(|e| format!("Kayıt penceresi görevi başarısız: {e}"))??;
+        match picked {
+            Some(dest) => Ok(Some(copy_file_to_destination(&src, std::path::Path::new(&dest))?)),
+            None => Ok(None),
+        }
+    }
+
+    #[tauri::command]
+    pub async fn copy_text_native(text: String) -> Result<(), String> {
+        win_copy_text(&text)
+    }
+
+    #[tauri::command]
+    pub async fn open_external_url(url: String) -> Result<(), String> {
+        let clean = validate_external_url(&url)?;
+        win_open_url(&clean)
+    }
+}
+
+const ALLOWED_EXTERNAL_YOUTUBE_HOSTS: &[&str] = &[
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "youtu.be",
+    "music.youtube.com",
+    "studio.youtube.com",
+];
+
+fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Harici URL boş olamaz".into());
+    }
+    if !trimmed.starts_with("https://") {
+        return Err("Yalnızca https:// şemalı bağlantılara izin verilir".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL geçersiz boşluk veya kontrol karakteri içeriyor".into());
+    }
+    let after_scheme = &trimmed["https://".len()..];
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Geçersiz URL alan adı".into());
+    }
+    let host = authority.to_ascii_lowercase();
+    if !ALLOWED_EXTERNAL_YOUTUBE_HOSTS.contains(&host.as_str()) {
+        return Err(format!("İzin verilmeyen harici alan adı: {host}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_extensions(extensions: &[String]) -> Vec<String> {
+    let cleaned: Vec<String> = extensions
+        .iter()
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .collect();
+    if cleaned.is_empty() {
+        vec!["mp4", "mov", "webm", "png", "jpg"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else {
+        cleaned
+    }
+}
+
+fn build_filter_spec_pattern(extensions: &[String]) -> String {
+    normalize_extensions(extensions)
+        .into_iter()
+        .map(|ext| format!("*.{ext}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn resolve_existing_source(
+    source_path: &str,
+    base_dir: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = source_path.trim();
+    if trimmed.is_empty() {
+        return Err("Kaynak dosya yolu boş olamaz".into());
+    }
+    let rel = std::path::Path::new(trimmed);
+    if rel
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Geçersiz kaynak dosya yolu".into());
+    }
+    if rel.is_file() {
+        return Ok(rel.to_path_buf());
+    }
+    if !rel.is_absolute() {
+        if let Some(base) = base_dir {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!("Kaynak dosya bulunamadı: {trimmed}"))
+}
+
+fn copy_file_to_destination(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+) -> Result<String, String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Hedef klasör oluşturulamadı: {e}"))?;
+    }
+    if src != dest {
+        std::fs::copy(src, dest).map_err(|e| format!("Dosya kopyalanamadı: {e}"))?;
+    }
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[cfg(windows)]
+mod win_native {
+    use windows::{
+        core::{HSTRING, PCWSTR},
+        Win32::{
+            Foundation::{ERROR_CANCELLED, GlobalFree, HANDLE, RPC_E_CHANGED_MODE},
+            System::{
+                Com::{
+                    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+                },
+                DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+                Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+            },
+            UI::Shell::{
+                Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
+                IFileSaveDialog, ShellExecuteW, FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR,
+                FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+            },
+            UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+
+    struct ComScope(bool);
+
+    impl ComScope {
+        fn enter() -> Result<Self, String> {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if hr.is_ok() {
+                Ok(Self(true))
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self(false))
+            } else {
+                Err(format!("COM başlatılamadı: {hr:?}"))
+            }
+        }
+    }
+
+    impl Drop for ComScope {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ClipboardGuard;
+
+    impl ClipboardGuard {
+        fn open() -> Result<Self, String> {
+            unsafe { OpenClipboard(None) }.map_err(|e| format!("Pano açılamadı: {e}"))?;
+            Ok(Self)
+        }
+    }
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseClipboard() };
+        }
+    }
+
+    fn is_cancelled(err: &windows::core::Error) -> bool {
+        err.code() == ERROR_CANCELLED.to_hresult()
+    }
+
+    pub fn pick_file(pattern: &str) -> Result<Option<String>, String> {
+        let _com = ComScope::enter()?;
+        unsafe {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("Dosya açma penceresi oluşturulamadı: {e}"))?;
+            let opts = dialog.GetOptions().map_err(|e| format!("Seçenek alınamadı: {e}"))?;
+            dialog
+                .SetOptions(opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
+                .map_err(|e| format!("Seçenek ayarlanamadı: {e}"))?;
+
+            let label_w = HSTRING::from("Medya Dosyaları");
+            let pattern_w = HSTRING::from(pattern);
+            let spec = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(label_w.as_ptr()),
+                pszSpec: PCWSTR(pattern_w.as_ptr()),
+            }];
+            dialog
+                .SetFileTypes(&spec)
+                .map_err(|e| format!("Filtre ayarlanamadı: {e}"))?;
+
+            match dialog.Show(None) {
+                Ok(()) => {}
+                Err(e) if is_cancelled(&e) => return Ok(None),
+                Err(e) => return Err(format!("Dosya seçici hatası: {e}")),
+            }
+
+            let item = dialog
+                .GetResult()
+                .map_err(|e| format!("Seçilen dosya alınamadı: {e}"))?;
+            let pwstr = item
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .map_err(|e| format!("Dosya yolu okunamadı: {e}"))?;
+            let path = pwstr.to_string().map_err(|e| format!("UTF-16 dönüşüm hatası: {e}"));
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            path.map(Some)
+        }
+    }
+
+    pub fn save_file(suggested_name: &str) -> Result<Option<String>, String> {
+        let _com = ComScope::enter()?;
+        unsafe {
+            let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("Kayıt penceresi oluşturulamadı: {e}"))?;
+            let opts = dialog.GetOptions().map_err(|e| format!("Seçenek alınamadı: {e}"))?;
+            dialog
+                .SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)
+                .map_err(|e| format!("Seçenek ayarlanamadı: {e}"))?;
+
+            let name_w = HSTRING::from(suggested_name);
+            dialog
+                .SetFileName(&name_w)
+                .map_err(|e| format!("Varsayılan ad ayarlanamadı: {e}"))?;
+            if let Some(ext) = std::path::Path::new(suggested_name)
+                .extension()
+                .and_then(|e| e.to_str())
+            {
+                let ext_w = HSTRING::from(ext);
+                let _ = dialog.SetDefaultExtension(&ext_w);
+            }
+
+            match dialog.Show(None) {
+                Ok(()) => {}
+                Err(e) if is_cancelled(&e) => return Ok(None),
+                Err(e) => return Err(format!("Kayıt penceresi hatası: {e}")),
+            }
+
+            let item = dialog
+                .GetResult()
+                .map_err(|e| format!("Hedef dosya alınamadı: {e}"))?;
+            let pwstr = item
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .map_err(|e| format!("Hedef yol okunamadı: {e}"))?;
+            let path = pwstr.to_string().map_err(|e| format!("UTF-16 dönüşüm hatası: {e}"));
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            path.map(Some)
+        }
+    }
+
+    pub fn copy_text(text: &str) -> Result<(), String> {
+        const CF_UNICODETEXT: u32 = 13;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)
+                .map_err(|e| format!("Pano belleği ayrılamadı: {e}"))?;
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                return Err("Pano belleği kilitlenemedi".into());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hmem);
+
+            let _clip = match ClipboardGuard::open() {
+                Ok(g) => g,
+                Err(err) => {
+                    let _ = GlobalFree(Some(hmem));
+                    return Err(err);
+                }
+            };
+            if let Err(e) = EmptyClipboard() {
+                let _ = GlobalFree(Some(hmem));
+                return Err(format!("Pano temizlenemedi: {e}"));
+            }
+            if let Err(e) = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))) {
+                let _ = GlobalFree(Some(hmem));
+                return Err(format!("Panoya yazılamadı: {e}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn open_url(url: &str) -> Result<(), String> {
+        let op = HSTRING::from("open");
+        let target = HSTRING::from(url);
+        let hinst = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (hinst.0 as isize) <= 32 {
+            return Err(format!("Tarayıcı açılamadı (ShellExecuteW kodu: {})", hinst.0 as isize));
+        }
+        Ok(())
+    }
+}
+
+fn win_pick_file(extensions: &[String]) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let pattern = build_filter_spec_pattern(extensions);
+        win_native::pick_file(&pattern)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = extensions;
+        Err("Yerel dosya seçici yalnızca Windows üzerinde desteklenir.".into())
+    }
+}
+
+fn win_save_file(suggested_name: &str) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        win_native::save_file(suggested_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = suggested_name;
+        Err("Yerel kaydetme penceresi yalnızca Windows üzerinde desteklenir.".into())
+    }
+}
+
+fn win_copy_text(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_native::copy_text(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("Yerel pano yalnızca Windows üzerinde desteklenir.".into())
+    }
+}
+
+fn win_open_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_native::open_url(url)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("Harici tarayıcı açma yalnızca Windows üzerinde desteklenir.".into())
     }
 }
 
@@ -689,7 +1078,11 @@ pub fn run() {
             ipc::flow_cancel_job,
             ipc::flow_get_active_session,
             ipc::flow_save_active_session,
-            ipc::diagnostics_export_bundle
+            ipc::diagnostics_export_bundle,
+            ipc::pick_media_file,
+            ipc::save_output_file,
+            ipc::copy_text_native,
+            ipc::open_external_url
         ])
         .build(tauri::generate_context!())
         .expect("Tauri oluşturulamadı");
@@ -741,5 +1134,68 @@ mod tests {
         assert_eq!(resolve_route_timeout_secs("/api/v1/pipeline/preview"), 180);
         assert_eq!(resolve_route_timeout_secs("/api/v1/jobs?limit=20"), 30);
         assert_eq!(resolve_route_timeout_secs("/health"), 30);
+    }
+
+    #[test]
+    fn test_native_filter_spec_and_extension_sanitization() {
+        let exts = vec![".mp4".into(), " MOV ".into(), "bad/ext".into(), "png".into()];
+        assert_eq!(normalize_extensions(&exts), vec!["mp4", "mov", "png"]);
+        assert_eq!(build_filter_spec_pattern(&exts), "*.mp4;*.mov;*.png");
+        assert_eq!(build_filter_spec_pattern(&[]), "*.mp4;*.mov;*.webm;*.png;*.jpg");
+    }
+
+    #[test]
+    fn test_resolve_existing_source_and_copy_to_destination() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hustler_rust_test_{stamp}"));
+        std::fs::create_dir_all(dir.join("renders")).expect("mkdir");
+        let src_rel = "renders/sample.mp4";
+        std::fs::write(dir.join(src_rel), b"mp4-content").expect("write");
+
+        let resolved = resolve_existing_source(src_rel, Some(&dir)).expect("resolve");
+        assert_eq!(resolved, dir.join(src_rel));
+        assert!(resolve_existing_source("../escape.mp4", Some(&dir)).is_err());
+        assert!(resolve_existing_source("", Some(&dir)).is_err());
+
+        let dest = dir.join("export").join("saved.mp4");
+        let copied = copy_file_to_destination(&resolved, &dest).expect("copy");
+        assert_eq!(copied, dest.to_string_lossy());
+        assert_eq!(std::fs::read(&dest).expect("read"), b"mp4-content");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_copy_text_native_writes_unicode_to_clipboard() {
+        if let Err(err) = win_copy_text("Hustler Çeşitli Pano Testi 9:16") {
+            assert!(
+                err.contains("0x80070005") || err.contains("E_ACCESSDENIED"),
+                "unexpected clipboard error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_external_url_allows_only_safe_youtube_https() {
+        assert_eq!(
+            validate_external_url(" https://www.youtube.com/shorts/abc123 ").expect("valid"),
+            "https://www.youtube.com/shorts/abc123"
+        );
+        assert!(validate_external_url("https://youtu.be/xyz987").is_ok());
+        assert!(validate_external_url("https://m.youtube.com/watch?v=1").is_ok());
+        assert!(validate_external_url("https://studio.youtube.com/channel/UC1").is_ok());
+        assert!(validate_external_url("https://music.youtube.com/watch?v=1").is_ok());
+        assert!(validate_external_url("http://www.youtube.com/watch?v=1").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("https://evil.com/watch?v=1").is_err());
+        assert!(validate_external_url("https://youtube.com.evil.com/watch").is_err());
+        assert!(validate_external_url("https://youtube.com@evil.com/watch").is_err());
+        assert!(validate_external_url("https://www.youtube.com/watch?v=1 & calc").is_err());
+        assert!(validate_external_url("https://www.youtube.com/watch\ncalc").is_err());
+        assert!(validate_external_url("").is_err());
     }
 }

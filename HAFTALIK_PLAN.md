@@ -1,391 +1,368 @@
-# HUSTLER CORE — HAFTALIK MİMARİ YÜRÜTME PLANI (GÖREV 2.5 KAPANIŞ YAMASI + HAFTA 3)
+# HUSTLER v1.1 — MİMARİ KRİTİKLİK SIRALI MASTER YOL HARİTASI VE GÖREV YÖNERGESİ (HAFTA 5 – HAFTA 8)
 
-> **BAŞ MİMAR KULLANIM PROTOKOLÜ (CODER & TESTER AJANLAR İÇİN KRİTİK UYARI):**
-> 1. **ÖN KOŞUL (GIT COMMIT):** Başlamadan önce mevcut Hafta 1–2 değişikliklerini `git commit` ile kilitleyin; böylece her görevin `git diff --name-only` kapsam denetimi net çalışır.
-> 2. **AYRI OTURUM & SIRALI TEKİL ADIM KURALI:** Coder ve Tester ajanlar (`Gemini 4 Hydrogen High/XHigh`) **farklı/bağımsız sohbet oturumlarında** çalıştırılmalıdır. Tüm görevleri tek mesajda topluca yapıştırmayın; sırasıyla ilerleyin:
->    - **`GÖREV 2.5` (Hafta 2 Kapanış Yaması — İLK ADIM)** -> **`GÖREV 3.1`** -> **`GÖREV 3.2`** -> **`GÖREV 3.3`** -> **`GÖREV 3.4`**
->    - Her adımda önce **CODER DİREKTİFİ** kutusunu Coder ajana verin; bittiğinde **TESTER DİREKTİFİ** kutusunu Tester ajana verip tüm kapılar `PASS` olmadan bir sonraki göreve geçmeyin.
-> 3. **HAFTA ORTASI & HAFTA SONU DENETİMİ:** `GÖREV 3.2` sonrasında (Hafta Ortası) ve `GÖREV 3.4` sonrasında (Hafta Sonu) Baş Mimar'a gelerek kod, tasarım ve paket bütçesi denetimi yaptırın.
+> **MİMARİ ANAYASA VE İŞLEYİŞ KURALI (CODER & TESTER AJANLARI İÇİN ZORUNLU):**
+> 1. **Tek Stüdyo Mimarisi (Single Production Studio):** Uygulamada video üretimi yapılan **tek çalışma alanı** `ShortsProductionStudio.tsx` bileşenidir. Eski 6 adımlı vitrin akışı (`FlowContainer` altındaki `AudioScreen`, `AssetsScreen`, `PreviewScreen`, `RenderScreen`) kaldırılarak tüm üretim akışı Tek Stüdyo üzerinde birleştirilir.
+> 2. **Sıfır Yeni Paket:** `npm install`, `pnpm add`, `uv add`, `cargo add` kesinlikle yasaktır. Yalnızca mevcut standart kütüphaneler ve kurulu paketler (`windows = "0.62"` vb.) kullanılır.
+> 3. **Sıfır Sahte Veri / Sıfır Tip İhlali:** `_DUMMY_MP4` gibi sahte dosya üretimi, `# type: ignore`, `Any`, `any`, `@ts-ignore` ve `[key: string]: unknown` kullanımı yasaktır.
+> 4. **Her Görev Sonu Zorunlu Derleyici Kapıları:**
+>    - Backend: `uv run ruff check services/ tools/ --select C901 --config "lint.mccabe.max-complexity = 10" && uv run mypy --strict services/core/hustler/`
+>    - Frontend: `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run`
+>    - Güvenlik & Bütçe: `uv run python tools/security/static_audit.py && uv run python tools/bench/run_bench.py` (`Raw JS <= 500.0 KB`, `Gzip <= 150.0 KB`)
 
 ---
 
-## TAMAMLANAN HAFTALAR DEFTERİ
+## MİMARİ KRİTİKLİK SIRALAMASI ÖZET TABLOSU
 
-| Hafta | Kapsam | Durum | Doğrulanan Kapılar |
+| Kritik Seviye | Faz / Hafta | Mimari Odak | Neden Bu Sırada? |
 | :--- | :--- | :--- | :--- |
-| **HAFTA 1** | Masaüstü Çalışma Zamanı (`HUSTLER_DATA_DIR`), Tauri CSP `http://asset.localhost`, Asset Scope Daraltma, Path Traversal & `.ass` Sanitize, Boş `src` Temizliği | **TAMAMLANDI (BAŞ MİMAR ONAYLI)** | Ruff `C901 <= 10`, Mypy `--strict` 74/74, Statik Güvenlik 3/3, Cargo Test 2/2, TSC `-b`, Vitest 183/183 (`PASS`) |
-| **HAFTA 2** | Birleşik Asenkron FFmpeg Render Motoru, GPU (`NVENC`/`AMF` -> `libx264`) Yedekleme, Canlı SSE İlerleme/İptal ve Rota Duyarlı IPC Timeout | **KAPANIŞ YAMASINDA (`GÖREV 2.5`)** | 9/9 Kapı `PASS`; erken SSE abonelik yarışı, eksik Vitest testleri ve `.gitignore` temizliği `GÖREV 2.5` ile kapatılıyor |
-| **HAFTA 3** | Tekil İmza Tema Revizyonu (60-30-10: Beyaz `#F7F9FC` / Gece Mavisi `#0A192F` / Obsidyen Siyah `#07090E`), Serbest Masa Ergonomisi ve `<= 500 KB` Paket Kilidi | **AKTİF YÜRÜTMEDE** | `GÖREV 2.5` -> `GÖREV 3.1` -> `GÖREV 3.2` -> `GÖREV 3.3` -> `GÖREV 3.4` |
+| **KRİTİK SEVİYE 1 (P0 - Bloklayıcı UX & Bundle)** | **HAFTA 5** | **Tek Stüdyo Konsolidasyonu (`ShortsProductionStudio`) & NLE Ergonomi Bütünlüğü** | JS bundle bütçesi `491.08 / 500.0 KB` sınırındadır (`8.92 KB` marj). Önce iki rakip üretim ekranı (`FlowContainer` vs `Studio`) tek stüdyoda birleştirilmeli ve mükerrer UI kontrolleri silinerek hem tasarım kopukluğu çözülmeli hem de ~35–45 KB bundle alanı açılmalıdır. |
+| **KRİTİK SEVİYE 2 (P0 - Sistem Dürüstlüğü & Masaüstü)** | **HAFTA 6** | **Sıfır Sahte Dosya (`_DUMMY_MP4` Tasfiyesi) & Saf Rust Yerel Dosya/Pano Köprüsü** | Tek Stüdyo kurulduktan sonra stüdyonun medya seçimi (Base64 RAM yerine yerel dosya yolu), MP4 dışa aktarma (`Farklı Kaydet`) ve hata yönetimi (`422/503` + Toast) gerçek masaüstü seviyesine çıkarılmalıdır. |
+| **KRİTİK SEVİYE 3 (P1 - Veri Bütünlüğü)** | **HAFTA 7** | **Stüdyo Ayarları ve AI Hafızasının Tam SQLite Kalıcılığı** | Stüdyodaki `audio_mix`, `mode`, `subtitle_style`, `has_original_audio`, `auto_ducking` ve `ai_summary` verileri `localStorage` geçiciliğinden kurtarılıp SQLite veritabanına bağlanmalıdır. |
+| **KRİTİK SEVİYE 4 (P2 - Ölçeklenebilirlik & SLA)** | **HAFTA 8** | **Monolit Bölme, Varlık Diyeti (`6 MB` PNG → `< 50 KB`) & Gerçek 60sn SLA Kanıtı** | 1.500+ satırlık dosyalar alt modüllere bölünmeli, kurulum paketindeki çift 3 MB logo optimize edilmeli ve 30–60 saniyelik gerçek Shorts videosu ile 15 dk SLA kapısı doğrulanmalıdır. |
 
 ---
 
-## KİLİTLENMİŞ ÜRÜN VE TASARIM ANAYASASI (TÜM HAFTALAR İÇİN GEÇERLİ)
+# HAFTA 5 (KRİTİK SEVİYE 1): TEK STÜDYO KONSOLİDASYONU VE BÜTÜNLEŞİK NLE ERGONOMİSİ
 
-- **Masa Düzeni:** Açılış ekranındaki **Serbest Sürüklenebilir Kanal Masası (`DraggableChannelCard`)** korunacaktır; kartların tuval dışına taşmasını önleyen üst sınır kilidi ve tek tıkla **"Masayı Hizala"** ergonomisi eklenecektir.
-- **Tekil Tema Mimarisi:** Açık/Koyu çift tema geçişi **olmayacaktır**. Tek bir imza tasarım yapısı kullanılacak; atıl `.dark` CSS bloğu ve `dark:*` sınıfları tasfiye edilerek hem görsel bütünlük sağlanacak hem de JS/CSS paket boyutu düşürülecektir.
-- **Resmi Renk Paleti (60-30-10 Kuralı):**
-  - **%60 Ana Yüzeyler (Saf & Soğuk Beyaz):** `#F7F9FC` uygulama zemini, `#FFFFFF` kart yüzeyleri, `#E2E8F0` / `#CBD5E1` ince sınır çizgileri.
-  - **%30 Birincil Kimlik & Etkileşim (Gece Mavisi / Koyu Lacivert):** `#0A192F` (hover: `#0F2544`) birincil aksiyon butonları, aktif sekme/seçim vurguları, başlık rozetleri ve odak halkaları (dağınık camgöbeği, mor, sarı, kırmızı karmaşası kaldırılacaktır).
-  - **%10 Kontrast Sahne & Tipografi (Obsidyen Siyah):** `#07090E` keskin ana tipografi, **9:16 Video Önizleme Sahnesi** ve **NLE Zaman Çizelgesi** odak alanı.
-- **Paket Bütçesi Kilidi:** Raw JS `<= 500.0 KB` (`512,000` bayt), Gzip `<= 150.0 KB` (`153,600` bayt) — `GÖREV 3.4` sonunda `budgets.json`, `run_bench.py` ve `test_bench.py` bu sınıra kilitlenecektir.
-
----
-
-## GÖREV 2.5 (ÖNCE BU ÇALIŞTIRILACAK) — Hafta 2 Kapanış Yaması: Kalıcı SSE Aboneliği (Erken Olay Yarışı Çözümü), Eksik Vitest Testleri ve `.gitignore` Temizliği
-
-### [KOPYALA -> CODER AJANA VER] — GÖREV 2.5 CODER DİREKTİFİ
-
-```text
-ROL: Hustler Core Kıdemli TypeScript / React Geliştiricisi.
-AGENTS.md KURALLARI:
-- Sohbet/açıklama yazma; yalnızca kod değişikliğini uygula ve doğrulama çıktısını paylaş.
-- YENİ PAKET EKLEME. Sıfır `any`, sıfır `@ts-ignore`, sıfır polling.
-- Yalnızca aşağıda listelenen 3 dosyaya dokun (ve proje kökündeki izlenmeyen geçici `cache_audio/` dizinini sil).
-
-YALNIZCA DOKUNULACAK DOSYALAR:
-1. .gitignore
-2. apps/desktop/src/components/channels/ChannelsScreen.tsx
-3. apps/desktop/src/test/result-player.test.tsx
-
-UYGULANACAK KESİN DEĞİŞİKLİKLER:
-
-1) .gitignore:
-- Dosya sonuna test/çalışma zamanı geçici medya çıktı dizinlerini ekle:
-  cache_audio/
-  renders/
-- Proje kök dizininde izlenmeyen geçici `cache_audio` klasörü varsa temizle.
-
-2) apps/desktop/src/components/channels/ChannelsScreen.tsx (satır ~685-799):
-- SORUN: `getEventBridge().onEvent` aboneliği şu an `useEffect(..., [activeRenderJobId])` içinde yalnızca HTTP 202 yanıtı döndükten sonra açılıyor. Çok hızlı tamamlanan veya anında hata veren renderlarda `job_completed` / `job_failed` olayı abonelik kurulmadan önce yayınlanırsa olay kaçıyor ve `isRenderingTpl` takılı kalıyor.
-- ÇÖZÜM:
-  a) `activeRenderJobIdRef = useRef<string | null>(null)`, `isRenderingTplRef = useRef<boolean>(false)` ve `selectedTemplateIdRef = useRef<string | null>(null)` tanımla; her render'da güncel tut (`activeRenderJobIdRef.current = activeRenderJobId`, `isRenderingTplRef.current = isRenderingTpl`, `selectedTemplateIdRef.current = selectedShortsTemplate?.id ?? null`).
-  b) `useEffect` bağımlılık dizisini `[activeRenderJobId]` yerine `[]` yap; yani `ChannelsScreen` mount olduğunda `getEventBridge().onEvent(...)` aboneliğini BİR KEZ kalıcı olarak başlat ve yalnızca bileşen unmount olduğunda `unlisten?.()` çağır.
-  c) `onEvent` geri çağrısı içinde olayın aktif şablon render işine ait olup olmadığını şu yardımcıyla doğrula:
-     `const matchesActiveJob = (jobId: string, evt: unknown): boolean => {`
-     `  if (activeRenderJobIdRef.current) return jobId === activeRenderJobIdRef.current`
-     `  if (!isRenderingTplRef.current || !selectedTemplateIdRef.current) return false`
-     `  const tplId = (evt as { template_id?: string }).template_id`
-     `  return Boolean(tplId && tplId === selectedTemplateIdRef.current)`
-     `}`
-     Böylece olay HTTP 202 yanıtından önce gelse bile (`activeRenderJobIdRef.current` henüz `null` iken) `template_id` üzerinden yakalanır ve hiçbir olay kaçmaz!
-  d) `resetRenderState` içinde `activeRenderJobIdRef.current = null` ve `isRenderingTplRef.current = false` değerlerini senkron olarak da sıfırla; `handleRenderTemplate` başında `isRenderingTplRef.current = true` ve `b.job_id` geldiğinde `activeRenderJobIdRef.current = b.job_id` değerini senkron ata.
-
-3) apps/desktop/src/test/result-player.test.tsx:
-- Mevcut 5 testi koru.
-- `canlı render ilerlemesi %64 gösterir ve İptal butonu onCancelRender tetikler` testine `renderProfile="FINAL"` ve `onRenderProfileChange={noop}` prop'larını da vererek `isRendering={true}` iken kalite seçici butonlarının devre dışı (`expect(screen.getByText('540p Taslak')).toBeDisabled()` ve `expect(screen.getByText('1080p HD')).toBeDisabled()`) olduğunu doğrula.
-- Dosya sonuna yeni bir `describe('ChannelsScreen /render-job ve SSE entegrasyonu', () => { ... })` bloğu ekle (`setIpcClient`, `resetIpcClient`, `setEventBridge`, `resetEventBridge`, `useFlowStore` kullanarak, sıfır `any` ile):
-  - `useFlowStore` içine 1 kanal (`id: 'ch_1'`) ve `activeChannelId: 'ch_1'` yükle; `proxyRequest` mock'unda `GET /api/v1/channels/ch_1/templates` çağrısına 1 şablon (`id: 'tpl_1'`, `title: 'Test Şablonu'`) döndür.
-  - Şablonu stüdyoda aç, `Dışa Aktar` butonuna tıkla:
-    1. `POST /api/v1/channels/ch_1/templates/tpl_1/render-job` isteğinin `profile: 'FINAL'` ile çağrıldığını doğrula (`{ status: 202, body: { job_id: 'job_99', status: 'RENDERING', progress: 5 } }` döndür).
-    2. Sahte `EventBridge` üzerinden `{ type: 'job_progress', job_id: 'job_99', progress: 55, step: 'Kareler işleniyor: %55' }` yayınla ve `studio-render-progress` içinde `%55` göründüğünü doğrula.
-    3. `studio-cancel-render` (`İptal`) butonuna tıklandığında `POST /api/v1/jobs/job_99/cancel` çağrıldığını doğrula; ayrıca `{ type: 'job_completed', job_id: 'job_99', output_path: 'renders/tpl_1_reels.mp4' }` senaryosunda sonuç oynatıcının (`result-player`) açıldığını doğrula.
-
-BİTTİĞİNDE ÇALIŞTIRILACAK ZORUNLU KAPI KOMUTLARI:
-- pnpm --filter desktop exec tsc -b
-- pnpm --filter desktop test -- --run src/test/result-player.test.tsx
-- uv run python tools/security/static_audit.py
-```
-
-### [KOPYALA -> TESTER AJANA VER] — GÖREV 2.5 TESTER DİREKTİFİ
-
-```text
-GÖREV 2.5 DOĞRULAMA KRİTERLERİ:
-1. `git status --short` çıktısında `?? cache_audio/` kalmadığını ve bu görevde yalnızca `.gitignore`, `apps/desktop/src/components/channels/ChannelsScreen.tsx` ve `apps/desktop/src/test/result-player.test.tsx` dosyalarının değiştiğini doğrula.
-2. `ChannelsScreen.tsx` içinde `getEventBridge().onEvent` aboneliğinin `useEffect(..., [])` ile bileşen ömrü boyunca kalıcı kurulduğunu ve `matchesActiveJob` ile hem `job_id` hem erken `template_id` eşleşmesini yaptığını kontrol et.
-3. `result-player.test.tsx` içinde hem `toBeDisabled()` kontrolünün hem de `ChannelsScreen` `/render-job` + SSE (`job_progress`, `job_completed`, `cancel`) entegrasyon testinin bulunduğunu doğrula.
-4. Şu 3 komutu çalıştır ve sıfır hatayla geçtiğini raporla:
-   - pnpm --filter desktop exec tsc -b
-   - pnpm --filter desktop test -- --run
-   - uv run python tools/security/static_audit.py
-```
+### GÖREV 5.1 — Tek Stüdyo Mimarisi: `FlowContainer` Vitrin Ekranlarının Tasfiyesi ve Çalışma Alanının Tekleştirilmesi
+- **Mimari Gerekçe:** Uygulamada aynı işi yapmaya çalışan iki kopuk dünya vardır: üst menüdeki eski 6 adımlı akış (`FlowContainer.tsx` -> `ScriptScreen`, `AudioScreen`, `AssetsScreen`, `PreviewScreen`, `RenderScreen`) ve `ChannelsScreen.tsx` içindeki gerçek `ShortsProductionStudio.tsx`. Üstelik 6 adımlı akışın sonunda çağrılan render rotası (`pipeline.py`) gerçek sahneleri değil, 2 adet sabit PNG dosyasını (`4.0 sn`) birleştirmektedir. Tüm çalışma alanı **Tek Stüdyo (`ShortsProductionStudio.tsx`)** altında birleştirilecektir.
+- **Coder Ajanı Direktifi:**
+  1. `apps/desktop/src/App.tsx`:
+     - `activeTab === 'pipeline'` dalındaki `<FlowContainer />` kullanımını kaldır; `activeView` olarak `'pipeline'` tetiklendiğinde kullanıcıyı doğrudan `'channels'` (Kanal ve Üretim Stüdyosu çalışma alanı) görünümüne yönlendir.
+  2. `apps/desktop/src/components/channels/ChannelsScreen.tsx`:
+     - Kanal fikir listesinden veya "Üretime Geç / Stüdyoda Aç" aksiyonlarından eski 6 adımlı akışa (`setActiveView('pipeline')`) geçiş yapan tüm noktaları doğrudan `ShortsProductionStudio` açacak (`selectedTemplate` / yeni şablon oluşturup stüdyoyu aktif edecek) şekilde bağla.
+  3. Ölü/Mükerrer Bileşen Tasfiyesi (Bundle Diyeti):
+     - Artık hiçbir yerden çağrılmayan eski akış ekranlarını (`FlowContainer.tsx`, `FlowStepper.tsx`, `AudioScreen.tsx`, `AssetsScreen.tsx`, `PreviewScreen.tsx`, `RenderScreen.tsx`, `ScriptScreen.tsx`), kullanılmayan `TemplateManager.tsx` (`src/components/templates/TemplateManager.tsx`, `src/lib/templates.ts`) ve tek-tema mimarisinde işlevsiz kalan `src/theme/ThemeContext.tsx` dosyalarını kaldır (veya yalnızca aktif kullanılan yardımcı fonksiyonları koru).
+     - İlgili birim testlerini (`src/test/flow-e2e.test.tsx`, `src/test/template-manager.test.ts`, `src/theme/ThemeContext.test.tsx`) Tek Stüdyo (`ShortsProductionStudio`) akışını test edecek şekilde güncelle/temizle.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `pnpm --filter desktop exec tsc -b` -> `0 hata`.
+  - `pnpm --filter desktop test -- --run` -> Tüm test dosyaları `PASS` (`act(...)` uyarısı olmadan).
+  - `uv run python tools/bench/run_bench.py` -> Raw JS bundle boyutunun `491.08 KB`'dan **`<= 465.0 KB`** seviyesine düştüğünü doğrula.
 
 ---
 
-## GÖREV 3.1 — Tekil İmza Tema Mimarisi (60-30-10: Beyaz `#F7F9FC` / Gece Mavisi `#0A192F` / Obsidyen Siyah `#07090E`), Küresel CSS Tasfiyesi ve `App.tsx` Paket Temizliği
-
-*(Ön Koşul: GÖREV 2.5 Tester tarafından YEŞİL onaylanmış olmalıdır.)*
-
-### [KOPYALA -> CODER AJANA VER] — GÖREV 3.1 CODER DİREKTİFİ
-
-```text
-ROL: Hustler Core Kıdemli UI/UX Mimar & TypeScript Geliştiricisi.
-AGENTS.md KURALLARI:
-- Sohbet/açıklama yazma; yalnızca kod değişikliğini uygula ve doğrulama çıktısını paylaş.
-- YENİ PAKET EKLEME. Sıfır `any`, sıfır `@ts-ignore`.
-- Yalnızca aşağıda listelenen 3 dosyaya dokun.
-
-YALNIZCA DOKUNULACAK DOSYALAR:
-1. apps/desktop/src/styles/global.css
-2. apps/desktop/tailwind.config.ts
-3. apps/desktop/src/App.tsx
-
-UYGULANACAK KESİN DEĞİŞİKLİKLER:
-
-1) apps/desktop/src/styles/global.css:
-- Satır 74–122 arasındaki `.dark { ... }` bloğunu TAMAMEN SİL (Uygulama tekil tema mimarisine geçmiştir; çift tema yoktur).
-- `:root` içindeki renk değişkenlerini Kilitlenmiş 60-30-10 Tasarım Anayasasına göre güncelle:
-  - %60 Saf & Soğuk Beyaz Yüzeyler:
-    `--color-bg-app: #F7F9FC;`
-    `--color-bg-surface: #FFFFFF;`
-    `--color-bg-surface-hover: #F1F5F9;`
-    `--color-bg-elevated: #FFFFFF;`
-    `--color-border-subtle: #E2E8F0;`
-    `--color-border-default: #CBD5E1;`
-    `--color-border-strong: #94A3B8;`
-  - %30 Gece Mavisi (Midnight Blue) Birincil Kimlik & Etkileşim:
-    `--color-primary: #0A192F;`
-    `--color-primary-hover: #0F2544;`
-    `--color-primary-fg: #FFFFFF;`
-    `--color-secondary: #EEF2F6;`
-    `--color-secondary-hover: #E2E8F0;`
-    `--color-secondary-fg: #0A192F;`
-    `--color-accent: #E2E8F0;`
-    `--color-accent-hover: #CBD5E1;`
-    `--color-accent-fg: #07090E;`
-    `--color-focus-ring: rgba(10, 25, 47, 0.22);`
-  - %10 Obsidyen Siyah Tipografi & Sahne Kontrastı:
-    `--color-text-primary: #07090E;`
-    `--color-text-secondary: #334155;`
-    `--color-text-muted: #64748B;`
-    `--color-stage-obsidian: #07090E;`
-  - Telemetri & Izgara:
-    `--color-destructive: #DC2626;`
-    `--color-destructive-hover: #B91C1C;`
-    `--color-destructive-fg: #FFFFFF;`
-    `--color-success: #059669;`
-    `--color-warning: #D97706;`
-    `--grid-dot-color: rgba(10, 25, 47, 0.06);`
-    `--grid-line-color: rgba(10, 25, 47, 0.045);`
-
-2) apps/desktop/tailwind.config.ts:
-- `theme.extend.colors` içine imza renk jetonlarını ekle (mevcut jetonları koru):
-  `navy: { DEFAULT: '#0A192F', hover: '#0F2544', soft: '#1E3A5F' },`
-  `obsidian: '#07090E',`
-
-3) apps/desktop/src/App.tsx:
-- PAKET OPTİMİZASYONU (KRİTİK): Satır 9'daki `import { TemplateManager } from './components/templates/TemplateManager'` içe aktarımını ve satır 202–203'teki erişilemeyen `) : activeTab === 'templates' ? (<div className="flex-1 overflow-y-auto"><TemplateManager /></div>` dalını KALDIR (`TemplateManager.tsx` ve `lib/templates.ts` dosyalarına DOKUNMA; birim testleri onları doğrudan import etmeye devam edecektir. Bu değişiklik tek başına üretim paketinden ~160 KB ölü `zod` + `TemplateManager` yükünü düşürür).
-- `App.tsx` içindeki TÜM `dark:*` sınıflarını temizle ve 60-30-10 paletini uygula:
-  - Kök kapsayıcı (`data-testid="app-root"`): `bg-[#F7F9FC] text-[#07090E]`
-  - Üst `<header>`: `bg-white border-b border-[#E2E8F0]`
-  - Birincil aksiyon butonları (`Kanallara Dön`, `Ayarları Kaydet ve Motorları Güncelle`): `bg-[#0A192F] hover:bg-[#0F2544] text-white` (eski `bg-cyan-600` sınıfını kaldır)
-  - Girdi (`input`) odak çerçevesi: `focus:border-[#0A192F]`
-  - Tüm `data-testid` (`app-root`, `connection-status-indicator`, `home-nav-btn`) ve `aria-label` özniteliklerini birebir koru.
-
-BİTTİĞİNDE ÇALIŞTIRILACAK ZORUNLU KAPI KOMUTLARI:
-- pnpm --filter desktop exec tsc -b
-- pnpm --filter desktop test -- --run src/theme/ThemeContext.test.tsx src/test/events-resilience.test.tsx src/test/flow-e2e.test.tsx src/test/template-manager.test.ts
-- pnpm --filter desktop build
-```
-
-### [KOPYALA -> TESTER AJANA VER] — GÖREV 3.1 TESTER DİREKTİFİ
-
-```text
-GÖREV 3.1 DOĞRULAMA KRİTERLERİ:
-1. `git diff --name-only` ile bu adımda YALNIZCA `apps/desktop/src/styles/global.css`, `apps/desktop/tailwind.config.ts` ve `apps/desktop/src/App.tsx` dosyalarının değiştiğini doğrula.
-2. `global.css` içinde `.dark` bloğunun kalmadığını, `--color-primary: #0A192F;`, `--color-bg-app: #F7F9FC;`, `--color-text-primary: #07090E;` değerlerinin tanımlandığını doğrula.
-3. `App.tsx` içinde hiçbir `dark:` sınıfının ve `TemplateManager` import'unun kalmadığını kontrol et.
-4. Şu komutları çalıştır ve tümünün geçtiğini raporla:
-   - pnpm --filter desktop exec tsc -b
-   - pnpm --filter desktop test -- --run
-   - pnpm --filter desktop build
-```
-
----
-                                                      ##BURDA KALINDI!! 3.2 GÖREVİNDEN DEVAM ET!!!
-## GÖREV 3.2 — Serbest Sürüklenebilir Kanal Masası (`DraggableChannelCard`) Ergonomisi ve `ChannelsScreen` + `HustlerAiWidget` 60-30-10 Tasarım Revizyonu
-
-*(Ön Koşul: GÖREV 3.1 Tester tarafından YEŞİL onaylanmış olmalıdır.)*
-
-### [KOPYALA -> CODER AJANA VER] — GÖREV 3.2 CODER DİREKTİFİ
-
-```text
-ROL: Hustler Core Kıdemli Frontend & Masaüstü Arayüz Geliştiricisi.
-AGENTS.md KURALLARI:
-- Sohbet/açıklama yazma; yalnızca kod değişikliğini uygula ve doğrulama çıktısını paylaş.
-- YENİ PAKET EKLEME. Sıfır `any`, sıfır `@ts-ignore`.
-- Serbest sürüklenebilir masa (`DraggableChannelCard`) mimarisini KORU; yalnızca sınır ergonomisini ve 60-30-10 renk paletini uygula.
-- Yalnızca aşağıda listelenen 3 dosyaya dokun.
-
-YALNIZCA DOKUNULACAK DOSYALAR:
-1. apps/desktop/src/components/channels/DraggableChannelCard.tsx
-2. apps/desktop/src/components/channels/ChannelsScreen.tsx
-3. apps/desktop/src/components/assistant/HustlerAiWidget.tsx
-
-UYGULANACAK KESİN DEĞİŞİKLİKLER:
-
-1) apps/desktop/src/components/channels/DraggableChannelCard.tsx:
-- SÜRÜKLENEBİLİR MASA SINIR GÜVENLİĞİ (`handleMouseMove`, satır ~60-66):
-  Kartların ekran dışına sürüklenip kaybolmasını önlemek için üst sınır (clamp) ekle:
-  `const parent = cardRef.current?.parentElement`
-  `const maxX = parent && parent.clientWidth > 380 ? parent.clientWidth - 372 : 2200`
-  `const maxY = parent && parent.clientHeight > 280 ? parent.clientHeight - 260 : 1200`
-  `latestX = Math.min(maxX, Math.max(12, originX + deltaX))`
-  `latestY = Math.min(maxY, Math.max(12, originY + deltaY))`
-- Dosyadaki TÜM `dark:*` sınıflarını kaldır ve 60-30-10 (Beyaz `#FFFFFF` / Gece Mavisi `#0A192F` / Obsidyen `#07090E`) paletini uygula:
-  - Kart gövdesi: `w-[360px] bg-white border border-[#E2E8F0] rounded-2xl p-5 select-none` (sürüklenirken `ring-2 ring-[#0A192F]/20 shadow-2xl`).
-  - Kanal başlığı: `text-[#07090E]`, kanal URL bağlantısı: `text-[#0A192F] hover:underline`.
-  - 4'lü metrik kutusu (`Abone`, `Araştırma`, `Senaryo`, `Viral`): Dağınık kırmızı/yeşil/sarı gökkuşağı renklerini kaldır; zemin `bg-[#F7F9FC] border border-[#E2E8F0]`, etiketler `text-slate-500`, rakamlar `text-[#07090E]` ve `Viral` skoru `text-[#0A192F]`.
-  - `Masayı Aç →` birincil butonu: `px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-[#0A192F] hover:bg-[#0F2544] text-white cursor-pointer`.
-  - Mevcut tüm prop'ları, `data-testid={`channel-card-${channel.id}`}` ve `aria-label="Kanalı Sil"` özniteliklerini koru.
-
-2) apps/desktop/src/components/channels/ChannelsScreen.tsx:
-- Dosyadaki TÜM `dark:*` sınıflarını temizle.
-- Üstteki ortak stil sabitlerini (satır ~35-51) 60-30-10 tasarım sistemine kilitle:
-  - `B_SEP = 'border-[#E2E8F0]'`
-  - `B_BOX = 'border-[#E2E8F0]'`
-  - `BG_CARD = 'bg-white'`
-  - `TXT_MAIN = 'text-[#07090E]'`
-  - `BADGE_BLUE = 'bg-[#0A192F]/10 text-[#0A192F] border-[#0A192F]/20'`
-  - `BADGE_CYAN = 'bg-[#0F2544]/10 text-[#0F2544] border-[#0F2544]/20'`
-  - `TAB_BLUE = 'border-[#0A192F] text-[#0A192F] bg-[#0A192F]/5'`
-  - `TAB_CYAN = 'border-[#0A192F] text-[#0A192F] bg-[#0A192F]/5'`
-  - `INP_CLS = 'w-full px-3 py-2 rounded-xl bg-white border border-[#CBD5E1] text-xs text-[#07090E] placeholder-slate-400 focus:border-[#0A192F] focus:outline-none'`
-  - `BTN_DARK = 'w-full py-2 px-3 rounded-xl text-xs font-semibold bg-[#0A192F] hover:bg-[#0F2544] text-white shadow-xs cursor-pointer inline-flex items-center justify-center gap-1.5'`
-- Dosya içindeki dağınık `bg-cyan-*`, `text-cyan-*`, `bg-violet-*`, `bg-zinc-900` birincil aksiyon ve sekme vurgularını `#0A192F` / `#0F2544` (Gece Mavisi) ve `#07090E` (Obsidyen Siyah) ile hizala.
-- SERBEST MASA HİZALAMA ERGONOMİSİ (`channels-canvas`, satır ~1735):
-  Sağ üstteki `+ Yeni Kanal` butonunun hemen soluna, dağınık sürüklenmiş kartları tek tıkla varsayılan düzenli ızgaraya geri hizalayan ikincil buton ekle:
-  `<button type="button" data-testid="reset-desk-positions-btn" onClick={() => setPositions({})} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white border border-[#CBD5E1] text-[#0A192F] hover:bg-[#F1F5F9] shadow-2xs cursor-pointer"><span>Masayı Hizala</span></button>`
-
-3) apps/desktop/src/components/assistant/HustlerAiWidget.tsx:
-- Dosyadaki TÜM `dark:*` sınıflarını temizle; çekmece yüzeyini `#FFFFFF`, sınırları `#E2E8F0`, birincil gönder/aksiyon butonlarını ve kullanıcı mesaj balonunu `#0A192F` (`Gece Mavisi`, `text-white`), metinleri `#07090E` yap.
-
-BİTTİĞİNDE ÇALIŞTIRILACAK ZORUNLU KAPI KOMUTLARI:
-- pnpm --filter desktop exec tsc -b
-- pnpm --filter desktop test -- --run
-```
-
-### [KOPYALA -> TESTER AJANA VER] — GÖREV 3.2 TESTER DİREKTİFİ
-
-```text
-GÖREV 3.2 DOĞRULAMA KRİTERLERİ:
-1. `git diff --name-only` ile bu görevde YALNIZCA `DraggableChannelCard.tsx`, `ChannelsScreen.tsx` ve `HustlerAiWidget.tsx` dosyalarının değiştiğini doğrula.
-2. Bu 3 dosyada tek bir `dark:` sınıfının bile kalmadığını (`Select-String -Pattern "dark:"` çıktısının 0 eşleşme verdiğini) doğrula.
-3. `DraggableChannelCard.tsx` içinde `maxX` / `maxY` üst sınır kilidinin ve `ChannelsScreen.tsx` içinde `data-testid="reset-desk-positions-btn"` (`Masayı Hizala`) butonunun bulunduğunu kontrol et.
-4. Şu 2 komutu çalıştır ve sıfır hatayla geçtiğini raporla:
-   - pnpm --filter desktop exec tsc -b
-   - pnpm --filter desktop test -- --run
-```
+### GÖREV 5.2 — Stüdyo Kabuk Bütünlüğü ve Mükerrer Kontrollerin (3x Mikser, 2x İndirme, 2x AI Chat) Tasfiyesi
+- **Mimari Gerekçe:** `ShortsProductionStudio.tsx` içinde aynı ayarlar 2–3 farklı yerde tekrarlanmakta, bu da hem kullanıcıda kopukluk hissi yaratmakta hem de üst barı 12 farklı elemanla sıkıştırmaktadır.
+- **Coder Ajanı Direktifi (`apps/desktop/src/components/channels/ShortsProductionStudio.tsx`):**
+  1. **Üst Bar Sadeleştirmesi (`#L624-L685`):**
+     - Üst bardaki mükerrer `SRT`, `Paket TXT` ve `WAV` indirme butonlarını (`#L638-L644`) kaldır (bu butonlar yalnızca `4. Ritim & İndir` sekmesinde kalacaktır).
+     - Üst barda sol tarafta yalnızca `← Kanallara Dön`, `Kanal Adı / Proje Başlığı` ve `Durum Rozeti`; sağ tarafta ise `AI Asistan`, `540p | 1080p` seçici, `Dışa Aktar (Render)` ve `Sonucu Oynat` butonları yer alsın.
+  2. **Tekil Ses & Mikser Merkezi (`#L850-L884`, `#L1256-L1292`, `#L1560-L1582`):**
+     - Alt Timeline içindeki mükerrer `Mikser` butonunu ve açılır çekmecesini (`showAudioMixer` state'i ve `#L1560-L1582` arasındaki 3 slider bloğunu) tamamen kaldır.
+     - Ses seçimi, TTS üretimi, `Şablon Müzik Seviyesi`, `ElevenLabs Ses Seviyesi`, `Oynatma Hızı` ve `Auto-Ducking` kontrollerinin tek merkezi `3. Altyazı & Ses` sekmesi olsun (`1. Senaryo` sekmesinde yalnızca hızlı `Seslendir (TTS)` tetikleyicisi kalsın).
+  3. **Tekil AI Asistanı (`#L645-L648`, `#L886-L923`):**
+     - `1. Senaryo` sekmesinin altındaki gömülü ikinci `AI Kurgu Danışmanı` sohbet kartını (`#L886-L923` ve ilgili `aiChatInput`/`aiChatReply`/`isAiChatLoading` yerel state'lerini) kaldır; üst bardaki `AI Asistan` butonu uygulamanın ana `HustlerAiWidget` panelini (`hustler:toggle-ai`) açıp kapatsın.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `ShortsProductionStudio.tsx` içinde `showAudioMixer` ve gömülü ikinci AI chat state'lerinin tamamen kalktığını doğrula.
+  - `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run` -> `PASS`.
 
 ---
 
-## GÖREV 3.3 — Shorts Üretim Stüdyosu (`ShortsProductionStudio`) ve `StatusBar` 60-30-10 Sinematik Tasarım Revizyonu
-
-*(Ön Koşul: GÖREV 3.2 Tester tarafından YEŞİL onaylanmış olmalıdır.)*
-
-### [KOPYALA -> CODER AJANA VER] — GÖREV 3.3 CODER DİREKTİFİ
-
-```text
-ROL: Hustler Core Kıdemli Video NLE Stüdyo Arayüz Geliştiricisi.
-AGENTS.md KURALLARI:
-- Sohbet/açıklama yazma; yalnızca kod değişikliğini uygula ve doğrulama çıktısını paylaş.
-- YENİ PAKET EKLEME. Sıfır `any`, sıfır `@ts-ignore`.
-- Yalnızca aşağıda listelenen 2 dosyaya dokun.
-
-YALNIZCA DOKUNULACAK DOSYALAR:
-1. apps/desktop/src/components/channels/ShortsProductionStudio.tsx
-2. apps/desktop/src/components/ui/StatusBar/StatusBar.tsx
-
-UYGULANACAK KESİN DEĞİŞİKLİKLER:
-
-1) apps/desktop/src/components/channels/ShortsProductionStudio.tsx:
-- Dosyadaki TÜM `dark:*` sınıflarını temizle.
-- 60-30-10 Sinematik NLE Stüdyo Hiyerarşisini uygula:
-  a) %60 Sol Denetçi (Inspector) & Üst Bar (`#F7F9FC` / `#FFFFFF` / `#E2E8F0`):
-     - `BORDER = 'border border-[#E2E8F0]'`
-     - `BG_CARD = 'bg-white'`
-     - `TXT_MAIN = 'text-[#07090E]'`
-     - `ACT = 'bg-white text-[#07090E]'`
-     - `BOX = 'p-2 rounded-lg border border-[#E2E8F0] bg-[#F7F9FC]'`
-     - `INP = 'w-full px-3 py-1.5 rounded-xl bg-white border border-[#CBD5E1] text-xs text-[#07090E] placeholder-slate-400 focus:border-[#0A192F] focus:outline-none'`
-     - `BTN_SEC = 'px-2.5 py-1 rounded-xl text-xs font-medium border border-[#E2E8F0] bg-white text-[#07090E] hover:bg-[#F1F5F9] cursor-pointer inline-flex items-center gap-1'`
-     - Sol `<aside>` panel zemini: `bg-[#F7F9FC] border-r border-[#E2E8F0]`.
-  b) %30 Gece Mavisi (`#0A192F` / `#0F2544`) Birincil Kontroller & Aktif Seçimler:
-     - `BTN_PRI = 'py-1.5 rounded-xl text-xs font-semibold bg-[#0A192F] hover:bg-[#0F2544] text-white disabled:opacity-50 cursor-pointer'`
-     - `ACT_CYAN = 'border-[#0A192F] bg-[#0A192F]/10 text-[#0A192F] ring-1 ring-[#0A192F] font-semibold'` (eski camgöbeği vurguları Gece Mavisi yap)
-     - `SUB_BTN = (sel: boolean) => (sel ? 'bg-[#0A192F] text-white border border-[#0A192F] font-bold' : 'border border-[#E2E8F0] text-slate-600')`
-     - Canlı render ilerleme çubuğu dolgu rengi (`studio-render-progress` içindeki bar): `bg-[#0A192F]`.
-  c) %10 Obsidyen Siyah (`#07090E`) 9:16 Video Önizleme Sahnesi ve NLE Zaman Çizelgesi Odak Alanı:
-     - Orta 9:16 telefon önizleme çerçevesi ve alt çok-kanallı NLE Zaman Çizelgesi (Timeline) odak alanını yüksek kontrastlı Obsidyen Siyah (`bg-[#07090E] text-white border-[#1E293B]`) olarak koru/keskinleştir; böylece beyaz/gece mavisi çalışma masası içinde video sahnesi sinematik odak noktası olsun.
-- Mevcut tüm `data-testid` (`shorts-production-studio`, `result-player`, `studio-render-profile`, `studio-render-progress`, `studio-cancel-render`), `role="dialog"` ve prop sözleşmelerini %100 koru.
-
-2) apps/desktop/src/components/ui/StatusBar/StatusBar.tsx:
-- Dosyadaki TÜM `dark:*` sınıflarını temizle; alt durum çubuğunu `bg-white border-t border-[#E2E8F0] text-[#07090E]` yap, Tanılama dışa aktarma butonunu `#0A192F` vurguyla hizala.
-
-BİTTİĞİNDE ÇALIŞTIRILACAK ZORUNLU KAPI KOMUTLARI:
-- pnpm --filter desktop exec tsc -b
-- pnpm --filter desktop test -- --run
-```
-
-### [KOPYALA -> TESTER AJANA VER] — GÖREV 3.3 TESTER DİREKTİFİ
-
-```text
-GÖREV 3.3 DOĞRULAMA KRİTERLERİ:
-1. `git diff --name-only` ile bu görevde YALNIZCA `ShortsProductionStudio.tsx` ve `StatusBar.tsx` dosyalarının değiştiğini doğrula.
-2. Her iki dosyada da `dark:` sınıfının kalmadığını (`Select-String -Pattern "dark:"` çıktısının 0 eşleşme verdiğini) doğrula.
-3. Şu 2 komutu çalıştır ve sıfır hatayla geçtiğini raporla:
-   - pnpm --filter desktop exec tsc -b
-   - pnpm --filter desktop test -- --run
-```
+### GÖREV 5.3 — Sahne, Timeline ve 9:16 Tuval Tam Senkronizasyonu + `2. Sahne & FX` Öncelik Hiyerarşisi
+- **Mimari Gerekçe:** Şu an `activeIdx` (9:16 önizlemeyi besleyen zaman bazlı indeks) ile `selectedSceneIdx` (sol paneli besleyen seçim indeksi) birbirinden kopuktur. Ayrıca `2. Sahne & FX` sekmesinde 22 adet Geçiş/Kamera Efekti butonu en üstte yer aldığı için kullanıcı en temel işlem olan **Sahne Medyası (`SlotMediaPicker`) ve Sahne Altyazısı** alanlarına ulaşmak için sürekli kaydırma yapmak zorunda kalmaktadır.
+- **Coder Ajanı Direktifi (`apps/desktop/src/components/channels/ShortsProductionStudio.tsx`):**
+  1. **Tam Senkron (`selectedSceneIdx` ↔ `activeIdx`):**
+     - Kullanıcı alt Timeline üzerinde bir sahneye tıkladığında, zaman çubuğunu sürüklediğinde (`onPointerSeek`) veya sol panelden bir sahne seçtiğinde hem `selectedSceneIdx` hem de `time` (ilgili sahnenin başlangıç saniyesine) birlikte güncellensin.
+     - Video oynatılıyorken (`playing === true`) `activeIdx` değiştikçe `selectedSceneIdx` de otomatik olarak `activeIdx` değerini takip etsin; video duraklatıldığında (`playing === false`) 9:16 önizleme her zaman `slots[selectedSceneIdx]` sahnesini göstersin.
+  2. **`2. Sahne & FX` Sekmesi Öncelik Hiyerarşisi (`#L934-L1152`):**
+     - Sekme 2'nin içindeki kontrol sırasını yukarıdan aşağıya şu şekilde yeniden diz:
+       1. **Sahne Medyası & Kadraj (`SlotMediaPicker` + `Tam Doldur / Sığdır` + Bölünmüş Ekran seçici)** — En üstte, kaydırma yapmadan doğrudan görünür!
+       2. **Sahne Altyazısı (`subtitle_text`) & AI Görsel Promptu (`visual_prompt` + `AI ile Yeniden Üret`)**.
+       3. **Geçiş (`TRANSITIONS`) & Kamera Efekti (`MOTIONS`) & Orijinal Ses (`has_audio`)** — 22 adet açık buton ızgarası yerine yan yana **2 kompakt `<select>` açılır kutusu** (`Geçiş Efekti` ve `Kamera Hareketi`) + `Orijinal Sesi Koru` onay kutusu olarak tek bir kompakt kartta toplansın.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `src/test/result-player.test.tsx` (veya `studio-helpers.test.ts`) içine sahne seçimi yapıldığında hem sol panelin hem 9:16 önizleme sahnesinin aynı sahneye senkronize olduğunu doğrulayan birim testi ekle ve çalıştır.
+  - `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run` -> `PASS`.
 
 ---
 
-## GÖREV 3.4 — Kalan Arayüz Bileşenlerinde `dark:*` Tasfiyesi ve Paket Bütçesi Kilidi (`<= 500.0 KB` Raw / `<= 150.0 KB` Gzip)
+### GÖREV 5.4 — Engelsiz 9:16 WYSIWYG Önizleme Tuvali, Sürüklenebilir Altyazı ve Birleşik Timeline Transport Bar
+- **Mimari Gerekçe:** 9:16 telefon önizlemesinin içindeki üst HUD rozetleri (`Geçiş: ... • Efekt: ...`) videoyu ve üst altyazıyı kapatmaktadır. Oynatma kontrolleri (`Başa Sar`, `Oynat`, `00:00`) ise Timeline'dan kopuk şekilde tuvalin altında havada asılı durmaktadır.
+- **Coder Ajanı Direktifi (`apps/desktop/src/components/channels/ShortsProductionStudio.tsx`):**
+  1. **Engelsiz 9:16 Tuval (`#L1396-L1462`):**
+     - 9:16 video karesinin **içinde** yer alan `Sahne #X`, `Geçiş • Efekt • Kadraj` ve `Sığdır/Dolgu` rozetlerini (`#L1428-L1444`) video karesinin dışına, 9:16 telefon çerçevesinin hemen üstündeki ince bilgi şeridine (`h-7`) taşı. Video tuvali %100 temiz WYSIWYG kalsın.
+  2. **Tuval Üzerinde Doğrudan Sürüklenebilir Altyazı (`yPct` Drag):**
+     - 9:16 tuval üzerindeki altyazı katmanına (`#L1446-L1461`) `onPointerDown` / `onPointerMove` / `onPointerUp` ile dikey sürükleme desteği ekle: kullanıcı altyazıyı telefon ekranı üzerinde fareyle yukarı/aşağı sürüklediğinde `subtitleStyle.yPct` değeri (`Math.max(10, Math.min(90, ...))`) canlı güncellensin.
+  3. **Birleşik Timeline Transport Bar (`#L1465-L1495`):**
+     - Tuvalin altında havada asılı duran `Başa sar`, `Oynat/Duraklat` ve `00:00 / 00:15` kontrollerini (`#L1465-L1473`) kaldırıp doğrudan alt NLE Timeline'ın üst başlık çubuğunun (`#L1478-L1494`) orta/sol kısmına entegre et.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run` -> `PASS`.
+  - `uv run python tools/security/static_audit.py && uv run python tools/bench/run_bench.py` -> `PASS`.
 
-*(Ön Koşul: GÖREV 3.3 Tester tarafından YEŞİL onaylanmış olmalıdır.)*
+---
 
-### [KOPYALA -> CODER AJANA VER] — GÖREV 3.4 CODER DİREKTİFİ
+# HAFTA 6 (KRİTİK SEVİYE 2): SİSTEM DÜRÜSTLÜĞÜ (SIFIR SAHTE DOSYA) VE YEREL RUST MASAÜSTÜ KÖPRÜSÜ
 
-```text
-ROL: Hustler Core Kıdemli Performans & Derleme Mühendisi.
-AGENTS.md VE GEMINI.md KURALLARI:
-- Sohbet/açıklama yazma; yalnızca kod değişikliğini uygula ve doğrulama çıktısını paylaş.
-- YENİ PAKET EKLEME. Sıfır `Any`, sıfır `# type: ignore`.
-- Paket Bütçesi Anayasa Kilidi: Raw JS `<= 500.0 KB` (`512,000` bayt), Gzip `<= 150.0 KB` (`153,600` bayt).
-- Yalnızca aşağıda listelenen 3 dosyaya dokun.
+### GÖREV 6.1 — Sahte 40-Bayt MP4 (`_DUMMY_MP4`) ve Sessiz Fallback'lerin Tasfiyesi
+- **Mimari Gerekçe:** İndirme, yükleme veya FFmpeg başarısız olduğunda 40 baytlık bozuk MP4 yazıp `200 OK` dönmek `AGENTS.md` "sıfır sahte/mock veri" kuralını ihlal etmekte ve hatayı gizlemektedir.
+- **Coder Ajanı Direktifi:**
+  1. `services/core/hustler/api/routes/channels.py` (`#L695-L740`):
+     - `_DUMMY_MP4` sabitini ve boş/hatalı durumda sahte MP4 yazan tüm blokları kaldır.
+     - Boş dosya yüklemesinde `HTTPException(status_code=422, detail="Geçerli bir medya dosyası yüklenmedi.")`, `yt-dlp` klonlama hatasında `HTTPException(status_code=503, detail="Kaynak video indirilemedi.")` döndür.
+  2. `services/core/hustler/api/routes/pipeline.py` (`#L700-L790`):
+     - FFmpeg bulunamadığında veya hata verdiğinde sahte MP4 yazıp `COMPLETED` dönen blokları kaldır; deterministik `HTTPException(status_code=503, detail="FFmpeg motoru kullanılamıyor veya render başarısız oldu.")` fırlat.
+  3. `apps/desktop/src/components/channels/ChannelsScreen.tsx` (`#L500-L610`, `#L910-L920`):
+     - Klonlama/yükleme çöktüğünde `assets/video/hook.mp4` ile sahte şablon oluşturan fallback kodunu kaldır; hatayı `addToast` ile kullanıcıya net bir hata bildirimi olarak göster.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `services/core/hustler/` altında `_DUMMY_MP4` aramasının `0` sonuç döndürdüğünü doğrula.
+  - `uv run pytest tests/ -v` ve `uv run mypy --strict services/core/hustler/` -> `PASS`.
 
-YALNIZCA DOKUNULACAK DOSYALAR:
-1. tools/bench/budgets.json
-2. tools/bench/run_bench.py
-3. tests/test_bench.py
+---
 
-UYGULANACAK KESİN DEĞİŞİKLİKLER:
+### GÖREV 6.2 — Saf Rust (`windows = "0.62"`) ile Yerel Dosya Aç, Farklı Kaydet ve Pano Komutları
+- **Mimari Gerekçe:** Tauri tarafında `plugin:dialog`, `plugin:fs` ve `plugin:clipboard` kurulu olmadığı için dosya seçme/kaydetme ve pano çağrıları hata verip düşmektedir. Yeni paket eklemeden mevcut `windows = "0.62"` crate'i ile yerel Windows API köprüsü kurulacaktır.
+- **Coder Ajanı Direktifi:**
+  1. `apps/desktop/src-tauri/Cargo.toml`:
+     - Mevcut `windows = { version = "0.62", features = [...] }` satırına gerekli Win32 özelliklerini (`Win32_UI_Shell`, `Win32_UI_Shell_Common`, `Win32_System_Com`, `Win32_System_DataExchange`, `Win32_System_Memory`) ekle (yeni crate ekleme!).
+  2. `apps/desktop/src-tauri/src/lib.rs`:
+     - `pick_media_file(extensions: Vec<String>) -> Result<Option<String>, String>`: Yerel dosya seçici açıp seçilen dosyanın mutlak yolunu döndüren Tauri komutu.
+     - `save_output_file(source_path: String, suggested_name: String) -> Result<Option<String>, String>`: Yerel "Farklı Kaydet" penceresi açıp render edilen MP4/SRT/WAV dosyasını hedef yola `std::fs::copy` ile kopyalayan Tauri komutu.
+     - `copy_text_native(text: String) -> Result<(), String>`: Yerel pano üzerinden metin kopyalayan Tauri komutu.
+     - Her 3 komutu `tauri::generate_handler![...]` içine kaydet ve birim testlerini ekle.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target-dir target/cargo-audit --lib` -> `PASS`.
+  - `uv run python tools/security/static_audit.py` -> `PASS`.
 
-1) tools/bench/budgets.json (satır 37-45):
-- `"production_bundle_js"` bütçesini GEMINI.md ve Kilitlenmiş Tasarım Anayasası hedefine kilitle:
-  - `"max_raw_size_kb": 500.0`
-  - `"max_raw_size_bytes": 512000`
-  - `"max_gzip_size_kb": 150.0`
-  - `"max_gzip_size_bytes": 153600`
+---
 
-2) tools/bench/run_bench.py (satır ~462-472):
-- `bench_frontend_bundle` fonksiyonunun varsayılan parametrelerini `max_raw_kb: float = 500.0` ve `max_gzip_kb: float = 150.0` olarak güncelle.
+### GÖREV 6.3 — Base64 RAM Yüklemesinin Kaldırılması ve Yerel Dosya/Pano Entegrasyonu
+- **Mimari Gerekçe:** Büyük video dosyalarını `<input type="file">` + `FileReader.readAsDataURL` ile Base64'e çevirip RAM'e almak büyük videolarda bellek şişmesine yol açmaktadır.
+- **Coder Ajanı Direktifi:**
+  1. `apps/desktop/src/lib/ipc.ts` ve `apps/desktop/src/lib/clipboard.ts`:
+     - `pickMediaFile`, `saveOutputFile` ve `copyTextNative` sarmalayıcılarını `invoke` üzerinden bağla (test ortamında güvenli fallback korunsun).
+  2. `apps/desktop/src/components/channels/ChannelsScreen.tsx` ve `ShortsProductionStudio.tsx`:
+     - Medya seçiminde `pickMediaFile` ile doğrudan yerel dosya yolu seçip backend'e yerel yol/stream olarak ilet; `ResultPlayerModal` içine `Bilgisayara Farklı Kaydet` (`saveOutputFile`) butonu ekle.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run` -> `PASS`.
 
-3) tests/test_bench.py (satır ~72-84):
-- `test_bench_frontend_bundle_meets_budget` testini yeni anayasal sınırlara güncelle:
-  - `res_raw, res_gz = bench_frontend_bundle(repo_root=repo_root, max_raw_kb=500.0, max_gzip_kb=150.0)`
-  - `assert res_raw.budget_ms == 500.0` ve `assert res_raw.measured_ms <= 500.0`
-  - `assert res_gz.budget_ms == 150.0` ve `assert res_gz.measured_ms <= 150.0`
+---
 
-BİTTİĞİNDE ÇALIŞTIRILACAK ZORUNLU KAPI KOMUTLARI:
-- pnpm --filter desktop build
-- uv run ruff check services/ tools/ --select C901 --config "lint.mccabe.max-complexity = 10"
-- uv run python tools/bench/run_bench.py
-- uv run pytest tests/test_bench.py
-```
+# HAFTA 7 (KRİTİK SEVİYE 3): STÜDYO AYARLARI VE AI HAFIZASININ TAM SQLITE KALICILIĞI
 
-### [KOPYALA -> TESTER AJANA VER] — GÖREV 3.4 VE HAFTA 3 KAPANIŞ TESTER DİREKTİFİ
+### GÖREV 7.1 — Şablon Stüdyosu Ayarlarının (`audio_mix`, `mode`, `subtitle_style`, `auto_ducking`) SQLite Kalıcılığı
+- **Mimari Gerekçe:** `updateActiveTemplate` şu an sunucuya yalnız başlık, süre ve sahneleri göndermekte; ses mikseri, altyazı stili ve çalışma modu yalnız `localStorage`'da tutulduğu için önbellek temizlendiğinde kaybolmaktadır.
+- **Coder Ajanı Direktifi:**
+  1. `services/core/hustler/db/schema.sql` ve `services/core/hustler/api/routes/channels.py`:
+     - `channel_templates` tablosuna `mode`, `audio_mix_json`, `subtitle_style_json`, `has_original_audio`, `auto_ducking` sütunlarını (mevcut veritabanları için idempotent `ALTER TABLE` migrasyonu ile) ekle.
+     - `GET` ve `PATCH /api/v1/channels/{channel_id}/templates/{template_id}` Pydantic modellerini bu alanları tam tipli okuyup yazacak şekilde genişlet (`reader = await self.db.get_reader()` / `await self.db.execute_write(...)` kurallarına tam uyumla).
+  2. `apps/desktop/src/components/channels/ChannelsScreen.tsx` ve `ShortsProductionStudio.tsx`:
+     - Stüdyodaki `audio_mix`, `mode`, `subtitle_style`, `has_original_audio`, `auto_ducking` değişikliklerini `updateActiveTemplate` üzerinden SQLite'a kaydet; `localStorage` yan-yama anahtarlarını (`hustler_tpl_extra_*`) kaldır.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `tests/test_channels.py` içine şablonun `audio_mix` ve `subtitle_style` ayarlarının `PATCH` sonrası `GET` ile SQLite'dan birebir döndüğünü doğrulayan test ekle ve çalıştır.
+  - `uv run mypy --strict services/core/hustler/ && pnpm --filter desktop exec tsc -b` -> `PASS`.
 
-```text
-GÖREV 3.4 VE HAFTA 3 KAPANIŞ DOĞRULAMA KRİTERLERİ:
-1. `git diff --name-only` ile Görev 3.4 kapsamında YALNIZCA `tools/bench/budgets.json`, `tools/bench/run_bench.py` ve `tests/test_bench.py` dosyalarının değiştiğini doğrula.
-2. `budgets.json` içinde `max_raw_size_kb: 500.0` ve `max_gzip_size_kb: 150.0` değerlerinin kilitlendiğini kontrol et.
-3. Hafta 3 tam kapanış kapılarını sırasıyla çalıştır ve tüm çıktıları (özellikle `run_bench.py` içindeki Ham KB ve Gzip KB ölçümlerini) raporla:
-   - pnpm --filter desktop exec tsc -b
-   - pnpm --filter desktop test -- --run
-   - pnpm --filter desktop build
-   - uv run ruff check services/ tools/ --select C901 --config "lint.mccabe.max-complexity = 10"
-   - uv run mypy --strict services/core/hustler/
-   - uv run python tools/security/static_audit.py
-   - uv run python tools/bench/run_bench.py
-   - uv run pytest tests/test_bench.py
-```
+---
+
+### GÖREV 7.2 — Kanal AI Özeti (`ai_summary`) ve AI Sohbet Geçmişinin SQLite Kalıcılığı
+- **Coder Ajanı Direktifi:**
+  1. `channels` tablosuna `ai_summary` ve `ai_chat_json` alanlarını idempotent migrasyonla ekle; `channelSlice.ts` ve `HustlerAiWidget.tsx` içindeki `localStorage` bağımlılığını kaldırıp backend API üzerinden kalıcı hale getir.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `uv run pytest tests/test_channels.py -v && pnpm --filter desktop test -- --run` -> `PASS`.
+
+---
+
+# HAFTA 8 (KRİTİK SEVİYE 4): MONOLİT BÖLME, VARLIK DİYETİ VE GERÇEK 60SN SLA KANITI
+
+### GÖREV 8.1 — Frontend & Backend Monolit Dosyalarının Modülerleştirilmesi
+- **Coder Ajanı Direktifi:**
+  1. `ShortsProductionStudio.tsx` (`1.591` satır) dosyasını `apps/desktop/src/components/channels/studio/` altında `StudioHeader.tsx`, `StudioSceneInspector.tsx`, `StudioPreviewStage.tsx` ve `StudioTimeline.tsx` alt bileşenlerine ayır (her dosya `< 450` satır).
+  2. `ChannelsScreen.tsx` (`1.828` satır) içindeki serbest çalışma masası ve modal bileşenlerini alt dosyalara ayır.
+  3. `services/core/hustler/api/routes/channels.py` (`1.764` satır) dosyasını sorumluluklarına göre alt modüllere böl (`lint.mccabe.max-complexity = 10` kuralına tam uyum).
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `uv run ruff check services/ tools/ --select C901 --config "lint.mccabe.max-complexity = 10"` -> `PASS`.
+  - `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run` -> `PASS`.
+
+---
+
+### GÖREV 8.2 — 6 MB Çift PNG Logo Optimizasyonu ve `mypy.ini` İç Modül Sıkılaştırması
+- **Coder Ajanı Direktifi:**
+  1. `apps/desktop/src/assets/` altındaki 3.05 MB'lık `HustlerLogo.png` ve `HustlerMark.png` dosyalarını tek bir optimize görsele (`< 50 KB`) indir.
+  2. `mypy.ini` içindeki iç modül `disallow_any_explicit = False` muafiyetlerini temizleyerek tam tip güvenliğini sağla.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `uv run mypy --strict services/core/hustler/` -> `0 hata`.
+  - `dist/` çıktısında 3 MB'lık PNG kalmadığını doğrula.
+
+---
+
+### GÖREV 8.3 — Gerçek 30–60 Saniyelik Shorts Kurgusu ile 5 Koşuluk SLA Ölçümü ve Doküman Senkronu
+- **Coder Ajanı Direktifi:**
+  1. `tools/release/verify_v1_release.py` ve `tools/release/timed_runs_report.json` ölçümünü 6 sahneli, TTS sesli, 30–60 saniyelik gerçek `TimelineCompiler` Shorts üretimiyle çalıştır (`<= 900 sn` SLA).
+  2. `AGENTS.md` (`Raw JS <= 500.0 KB` senkronu) ve `ARCHITECTURE_MAP.md` (Tek Stüdyo mimarisi ve yeni modül ağacı) belgelerini güncelle.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `uv run python tools/release/verify_v1_release.py` -> `[PASSED] YAYINA HAZIR (5/5)`.
+  - Tüm 9 derleyici, güvenlik, test ve bütçe kapısının %100 yeşil olduğunu doğrula.
+
+---
+
+# HAFTA 9 (ÜRETİM ÖNCESİ EKSİK KAPATMA PAKETİ): TARAYICI AÇMA KÖPRÜSÜ, PROTOTİP EŞİTLİĞİ VE ÇEKİLEN KANAL ADI
+
+### GÖREV 9.1 — Saf Rust (`Win32 ShellExecuteW`) ile Harici Tarayıcı Açma Köprüsü (`open_external_url`)
+- **Mimari Gerekçe:** `Tablolar` sekmesindeki `<a href={v.url} target="_blank">` bağlantısı Tauri v2 masaüstü kabuğunda (`tauri-plugin-opener` olmadığı için) kullanıcının varsayılan tarayıcısını güvenilir şekilde açmamaktadır. Yeni paket eklemeden mevcut `windows = "0.62"` crate'i ile harici YouTube bağlantıları işletim sistemi tarayıcısında açılacaktır.
+- **Coder Ajanı Direktifi:**
+  1. `apps/desktop/src-tauri/Cargo.toml`:
+     - Mevcut `windows = { version = "0.62", features = [...] }` listesine `"Win32_UI_WindowsAndMessaging"` özelliğini ekle (`ShellExecuteW` ve `SW_SHOWNORMAL` için; yeni crate ekleme!).
+  2. `apps/desktop/src-tauri/src/lib.rs`:
+     - `validate_external_url(raw: &str) -> Result<String, String>`: Yalnızca `https://` şemalı, kontrol karakteri/boşluk içermeyen ve güvenilir YouTube alan adlarına (`youtube.com`, `www.youtube.com`, `m.youtube.com`, `youtu.be`, `music.youtube.com`, `studio.youtube.com`) giden URL'lere izin ver.
+     - `ipc::open_external_url(url: String) -> Result<(), String>`: Windows'ta `ShellExecuteW` (`"open"`) ile bağlantıyı varsayılan sistem tarayıcısında başlat; `tauri::generate_handler![...]` içine ekle ve `validate_external_url` için Rust birim testi yaz.
+  3. `apps/desktop/src/lib/securityGuard.ts` ve `apps/desktop/src/lib/ipc.ts`:
+     - `ALLOWED_IPC_COMMANDS` kümesine `'open_external_url'` ekle (`static_audit.py` IPC eşleşmesi için).
+     - `ipc.ts` içine `export async function openExternalUrl(url: string): Promise<void>` yaz: Tauri çalışma zamanında (`__TAURI_INTERNALS__`) `secureInvoke('open_external_url', { url })`, test/tarayıcı ortamında ise `window.open(url, '_blank', 'noopener,noreferrer')` çağır.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target-dir target/cargo-audit --lib` -> `PASS`.
+  - `uv run python tools/security/static_audit.py` -> `4/4 PASS`.
+
+---
+
+### GÖREV 9.2 — `Tablolar` ve `Prototip` Kartlarında Aynı Format ("İzle ↗" Tarayıcı Yönlendirmesi + "Şablon Çıkart")
+- **Mimari Gerekçe:** `Tablolar` sekmesindeki `İzle ↗` tıklaması masaüstü tarayıcısını `openExternalUrl` ile açmalı; `Prototip` (`ProtoCard`) kartlarında ise `globalUrl` alanı hesaplanmasına rağmen hiç render edilmemekte ve `Şablon Çıkart` aksiyonu eksik kalmaktadır.
+- **Coder Ajanı Direktifi:**
+  1. `apps/desktop/src/components/channels/ChannelWorkspaceCards.tsx`:
+     - `VideoPerformanceTable`: Satırdaki `<a href={v.url} target="_blank">` yerine `onClick={() => void openExternalUrl(v.url!)}` çağıran `İzle ↗` düğmesine çevir (hata durumunda `addToast` veya sessiz olmayan uyarı göster).
+     - `ProtoCard`: Alt aksiyon çubuğuna `Tablolar` ile aynı formatta **`İzle ↗`** (`openExternalUrl(proto.globalUrl)`) ve Shorts formatındaki doğrudan video kartları (`isShort && onCloneAsTemplate && !proto.globalUrl.includes('results?search_query=')`) için **`Şablon Çıkart`** aksiyonunu ekle (`Şablon Seç & Stüdyoda Üret` ana aksiyonunun yanında).
+  2. `apps/desktop/src/components/channels/ChannelPrototypesTab.tsx` ve `apps/desktop/src/components/channels/ChannelsScreen.tsx`:
+     - `ChannelPrototypesTabProps` içine `onCloneAsTemplate?: (proto: ProtoItem) => void` prop'unu ekle ve `ChannelsScreen.tsx` üzerinden `studio.handleCloneTemplateFromUrl(proto.globalUrl, () => setActiveWorkspaceTab('templates'), proto.globalTitle)` işleyicisine bağla.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `result-player.test.tsx` veya `channels-ipc.test.ts` içine hem `VideoPerformanceTable` hem `ProtoCard` üzerinde `İzle ↗` tıklamasının `openExternalUrl` (doğru YouTube Shorts/Video URL'si) ve `Shorts` kartında `Şablon Çıkart` aksiyonunu tetiklediğini doğrulayan Vitest testleri ekle.
+  - `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run` -> `PASS`.
+
+---
+
+### GÖREV 9.3 — `Prototip → Shorts` Ekranında Sabit `'Kanal'` Etiketi Yerine Çekilen Kanal Adının Gösterilmesi
+- **Mimari Gerekçe:** `globalPrototypes.ts` içinde kanalın kendi Shorts/Videoları işlenirken `v.published_text || 'Kanal'` yazıldığı ve `_extract_tab_entries` (`channel_stats.py`) öğelere `channel_name` eklemediği için, Prototip ekranında `Shorts` filtresi seçildiğinde kaynak kanal adı yerine yalnızca `'Kanal'` görünmektedir. Benzer şekilde `ytsearch` (`discovery/service.py`) de `uploader_id` / `channel_url` handle bilgisini atlamaktadır.
+- **Coder Ajanı Direktifi:**
+  1. `services/core/hustler/services/channel_stats.py`:
+     - `_extract_channel_sync` içinde temiz `effective_channel_name` üret (`info.get("channel") or info.get("uploader") or info.get("title")` ile `" - YouTube"` son ekini temizle; boşsa `base_url` içinden `@handle` / kanal slug'ını çıkar).
+     - `_extract_tab_entries` içine `fallback_channel_name` parametresi ekle ve üretilen her `video`/`short` sözlüğüne `"channel_name": str(entry.get("channel") or entry.get("uploader") or entry.get("uploader_id") or fallback_channel_name or "").strip() or None` alanını yaz.
+  2. `services/core/hustler/discovery/service.py`:
+     - `_search_youtube_ytdlp_sync` içinde `channel_name` çözümlemesini `entry.get("channel") or entry.get("uploader") or entry.get("uploader_id")` ve gerekirse `channel_url`/`uploader_url` içindeki `@handle` parçasını alacak şekilde güçlendir.
+  3. `apps/desktop/src/store/flowTypes.ts`, `apps/desktop/src/components/channels/globalPrototypes.ts` ve `apps/desktop/src/components/channels/ChannelWorkspaceCards.tsx`:
+     - `RealVideoItem` arayüzüne `channel_name?: string | null` alanını ekle.
+     - `GlobalViralPrototype` arayüzüne açık `sourceChannelName: string` alanını ekle; `deriveGlobalViralPrototypes` içinde sabit `'Kanal'` metnini tamamen kaldır (`own` öğelerde `v.channel_name || liveStats.channel_name || channelName`, niş/arama öğelerinde `bm.channel_name || i.channelName || 'YouTube Niş'`).
+     - `ProtoCard` kartında her Shorts ve Video prototipinin üzerinde çekilen kanalın gerçek adını (`proto.sourceChannelName`) belirgin bir kanal etiketi/rozeti olarak göster.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `tests/test_channels.py` veya `tests/test_discovery_service.py` içine Shorts tabından çekilen öğelerin `channel_name` taşıdığını doğrulayan birim testi ekle.
+  - `apps/desktop/src/test/channels-store.test.ts` içine `liveStats.shorts` öğesinin `published_text` olmadan `deriveGlobalViralPrototypes` ile dönüştürüldüğünde `'Kanal'` yerine gerçek kanal adını (`sourceChannelName` ve `retentionBadge`) döndürdüğünü doğrulayan test ekle.
+  - `uv run ruff check services/ tools/ --select C901 --config "lint.mccabe.max-complexity = 10" && uv run mypy --strict services/core/hustler/` -> `PASS`.
+  - `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run && uv run python tools/security/static_audit.py` -> `PASS`.
+  - `pnpm --filter desktop build` ile `Raw JS <= 500.0 KB` ve `Gzip <= 150.0 KB` sınırlarının korunduğunu doğrula.
+
+---
+
+# HAFTA 10 (STÜDYO v2 MOTORU): 3-KANAL GERÇEK ZAMANLI SES, PRO ALTYAZI & SQLİTE ŞABLON DNA'SI
+
+> **MİMARİ HEDEF (Onaylı Maket: `hustler_studio_v2_mockup`):**
+> Çekilen veya oluşturulan bir Shorts şablonunun **sesini, arka plan müziğini (BGM), geçiş SFX'lerini, kelime-grubu/karaoke altyazısını, eski gömülü yazı maskesini ve sahne sürelerini** kullanıcının tam kontrolüne vermek; hem canlı 9:16 önizlemede hem `TimelineCompiler` renderında %100 gerçek zamanlı ve senkron çalıştırmak. (Ekstra API anahtarı zorunlu değildir.)
+
+### GÖREV 10.1 — SQLite Veritabanı Genişletmesi (`channel_media_assets` + Şablon DNA/BGM) & `useChannelTemplates` Yaşam Döngüsü Sertleştirmesi
+- **Mimari Gerekçe:** Bağımsız BGM, geçiş SFX'leri, genişletilmiş altyazı stilleri ve tersine mühendislik DNA'sı SQLite WAL üzerinde kalıcı olmalı; ayrıca paralel testte (`result-player.test.tsx:550`) yakalanan `useChannelTemplates.ts` unmount `saveTimerRef` sızıntısı ve ardışık güncelleme (`selectedShortsTemplate` closure) ezilmesi kalıcı olarak kapatılmalıdır.
+- **Coder Ajanı Direktifi:**
+  1. `services/core/hustler/storage/channels.py`:
+     - `channel_templates` tablosuna idempotent `_migrate_columns` ile `bgm_path TEXT NOT NULL DEFAULT ''` ve `template_dna_json TEXT NOT NULL DEFAULT '{}'` sütunlarını ekle; `ChannelTemplate` dataclass (`bgm_path`, `template_dna`) + `to_dict()`, `create_template()`, `update_template()` ve `SELECT` sorgularına bağla.
+     - `_parse_audio_mix` içine geri uyumlu yeni alanları ekle (`bgm`: 0..100 varsayılan `35`, `sfx`: 0..100 varsayılan `80`, `duck_level`: 0.1..0.8 varsayılan `0.2`, `suppress_vocals`: `bool`, `bgm_offset_sec`: `float`, `bgm_fade_in`: `float`, `bgm_fade_out`: `float`).
+     - `_parse_subtitle_style` / yeni `_parse_template_dna` yardımcılarını strict tipli yaz (sıfır `Any` / sıfır `# type: ignore`).
+     - Yeni ilişkisel tablo: `channel_media_assets` (`id TEXT PRIMARY KEY`, `channel_id TEXT NOT NULL`, `asset_kind TEXT NOT NULL`, `label TEXT NOT NULL`, `tags_json TEXT NOT NULL DEFAULT '[]'`, `file_path TEXT NOT NULL`, `duration_sec REAL NOT NULL DEFAULT 0.0`, `has_audio INTEGER NOT NULL DEFAULT 0`, `created_at REAL NOT NULL`) + `idx_assets_channel_kind` indeksi. `ChannelRepository` içinde `add_media_asset`, `list_media_assets`, `delete_media_asset` metotlarını yaz (`get_reader()` try/finally `close()`, `execute_write()` kurallarına tam uyum).
+  2. `services/core/hustler/api/routes/channel_schemas.py` & `pipeline.py` (`StudioSubtitleStyle`):
+     - `StudioSubtitleStyle` içine `words_per_cue: int = 1` (`0..4`), `active_color: str = ""`, `uppercase: bool = True`, `outline_px: int = 6`, `bg_alpha: int = 80`, `mask_source_caption: bool = False` alanlarını ekle.
+     - `TemplateAudioMixPayload`, `TemplateSlotPayload` (`sfx`, `sfx_volume`, `media_offset_sec`), `TemplateCreateRequest`, `TemplateUpdateRequest` (`bgm_path`, `template_dna`) ve `TemplateTtsRequest` (`bgm_path`, `bgm_volume`, `sfx_volume`, `duck_level`, `suppress_vocals`, `bgm_offset_sec`, `bgm_fade_in`, `bgm_fade_out`, `mask_source_caption`) şemalarını güncelle.
+  3. `apps/desktop/src/components/channels/useChannelTemplates.ts` & `apps/desktop/src/lib/ipc.ts`:
+     - `useChannelTemplates.ts` içinde `useEffect(() => () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current) }, [])` temizliği ekle ve `updateActiveTemplate` içinde `selectedShortsTemplateRef.current` üzerinden art arda çağrıların önceki yamayı ezmesini engelle.
+     - `ipc.ts` `openExternalUrl` fonksiyonunda tarayıcı/test dalında da `!/^https:\/\//i.test(clean)` güvenlik reddini uygula.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `uv run ruff check services/ tools/ --select C901 --config "lint.mccabe.max-complexity = 10" && uv run mypy --strict services/core/hustler/` -> `PASS`.
+  - `tests/test_channels.py` içine `bgm_path`, `template_dna`, genişletilmiş `subtitle_style`/`audio_mix` ve `channel_media_assets` CRUD testlerini ekle ve çalıştır.
+  - `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run src/test/result-player.test.tsx` -> `PASS`.
+
+---
+
+### GÖREV 10.2 — Pro `.ass` Altyazı Motoru (`AssDocument v2`) & Dahili Telifsiz SFX Üreticisi
+- **Mimari Gerekçe:** Kullanıcı `1 Kelime (Hormozi)` dışında `2–3 Kelime` öbekleri veya `Tam Cümle` modunu seçebilmeli, aktif okunan kelimenin ayrı vurgulanmasını (`active_color`) kontrol edebilmeli ve ek indirme gerektirmeden tüm geçiş SFX'lerine (`Whoosh`, `Pop`, `Impact`, `Glitch`, `Riser`) anında erişebilmelidir.
+- **Coder Ajanı Direktifi:**
+  1. `services/core/hustler/generators/subtitle_generator.py`:
+     - `SubtitleStyle` içine `words_per_cue`, `active_color`, `uppercase`, `outline_px`, `bg_alpha` ekle; `from_studio(...)` bu alanları ASS hex alfa (`bg_alpha` -> `&H{AA}000000&`), kontur ve karaoke rengine çevirsin.
+     - `AssDocument.generate(words, style)`:
+       - `words_per_cue == 1`: mevcut tek-kelime Hormozi akışı.
+       - `words_per_cue in (2, 3)` veya `0` (cümle/pencere): `WordTiming[]` listesini grupla; grup penceresi boyunca tüm grup ekranda görünürken **yalnız o anda okunan kelime** `active_color` etiketiyle (`\c&H...&`) parlasın, diğer kelimeler `primary_color` ile gösterilsin (`uppercase=True` ise metin büyük harfe çevrilsin).
+     - `word_timings_from_slots(slots)` yardımcı fonksiyonu ile kullanıcı bir sahnenin altyazısını elle güncellediğinde kelimelerin ilgili slotun `[start_sec, end_sec]` sınırlarına dağıtılmasını sağla.
+  2. `services/core/hustler/generators/sfx_synthesizer.py` (yeni saf stdlib `wave` + `math` modülü — sıfır yeni paket!):
+     - `ensure_sfx_pack(sfx_dir: Path = Path("assets/sfx")) -> dict[str, Path]`: Eksikse `whoosh.wav` (gürültü/frekans süpürme), `pop.wav`, `impact.wav`, `glitch.wav` ve `riser.wav` dosyalarını sentezleyip döndür.
+     - `services/core/hustler/api/routes/channel_media.py`: `GET /api/v1/channels/sfx-pack` rotasıyla kullanılabilir SFX listesi ve yerel dosya yollarını sun.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `AssDocument.generate` için `words_per_cue = 1, 2, 3, 0`, `active_color`, `uppercase` ve `bg_alpha` çıktısını doğrulayan birim testleri ekle.
+  - `ensure_sfx_pack` için tüm 5 WAV dosyasının geçerli WAV başlığıyla üretildiğini doğrulayan birim testi ekle.
+  - `uv run mypy --strict services/core/hustler/ && uv run ruff check services/ --select C901 --config "lint.mccabe.max-complexity = 10"` -> `PASS`.
+
+---
+
+### GÖREV 10.3 — 4-Katmanlı FFmpeg `TimelineCompiler` (BGM + Geçiş SFX + Vokal Bastırma + Eski Altyazı Maskesi)
+- **Mimari Gerekçe:** Önizlemede ve dışa aktarımda BGM, geçiş SFX'leri, orijinal ses vokal filtresi ve Blueprint eski altyazı kapatma maskesi birebir FFmpeg filtergraph'ına derlenmelidir.
+- **Coder Ajanı Direktifi (`services/core/hustler/generators/timeline_compiler.py` & `channel_render.py`):**
+  1. `SlotClip` içine `sfx: str = "none"`, `sfx_volume: float = 0.8`, `media_offset_sec: float = 0.0` ekle. Video klip girişlerinde (`add_input`) video ve `media_offset_sec > 0` ise `-ss {media_offset_sec:.3f}` uygula.
+  2. `AudioMixSpec` içine `bgm_path: str = ""`, `bgm_volume: float = 0.35`, `sfx_volume: float = 0.8`, `duck_level: float = 0.2`, `suppress_vocals: bool = False`, `bgm_offset_sec: float = 0.0`, `bgm_fade_in: float = 0.4`, `bgm_fade_out: float = 0.8` ekle.
+  3. `_audio(...)` DAG güncellemesi:
+     - `suppress_vocals=True` ise `[base_idx:a]` üzerine `pan=stereo|c0=c0-c1|c1=c1-c0,highpass=f=120` filtresi ekle.
+     - `bgm_path` mevcut ve dosya diskte varsa döngülü giriş (`-stream_loop -1`) olarak ekle, fade-in/out uygula, varsa `[tpl]` ile `[bed]` olarak birleştirip `sidechaincompress` ile Voice Track geldiğinde `duck_level` hedefine bastır.
+     - Slot sınırlarında (`start_sec > 0` ve `sfx != "none"`) `ensure_sfx_pack()` içinden gelen SFX dosyasını `adelay={ms}|{ms},volume={vol}` ile ekle (ducking dışı) ve son `amix` düğümüne bağla.
+  4. Eski Altyazı Maskesi (`mask_source_caption: bool = False`, `caption_y_pct: int = 78`):
+     - `Blueprint` modunda `mask_source_caption=True` ise `[bg]` üzerine `caption_y_pct` merkezli yarı-saydam koyu maske bandı (`drawbox=x=0:y=...:w=iw:h=ih*0.14:color=black@0.86:t=fill`) uygula, sonra `.ass` altyazıyı üstüne bas.
+  5. `channel_render.py` içinde `_prepare_template_render` & `_build_template_cmd` güncellemelerini `slots` düzenlemeleri (elle değiştirilen altyazı metinleri dahil `.ass` senkronu), `bgm_path`, `sfx_pack` ve `mask_source_caption` ile tam bağla (`GraphValidator` + `C901 <= 10` uyumlu).
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `tests/test_timeline_compiler.py` içine BGM + Fade + Ducking, `adelay` SFX, `suppress_vocals` ve `mask_source_caption` testlerini ekle (AST derleme + gerçek FFmpeg render geçmeli).
+  - `uv run pytest tests/test_timeline_compiler.py -v && uv run mypy --strict services/core/hustler/` -> `PASS`.
+
+---
+
+### GÖREV 10.4 — Tek Stüdyo v2 Ön Yüzü (Onaylı Maket): Pro Altyazı, 3-Kanal Gerçek Zamanlı Ses/SFX ve 5-Katmanlı Timeline
+- **Mimari Gerekçe:** Kullanıcı [hustler_studio_v2_mockup](file:///C:/Users/Deniz/.gemini/antigravity/brain/c22bc4f8-9937-441e-aac1-33cc099ddb39/hustler_studio_v2_mockup_1794832926849.jpg) maketindeki tüm kontrolleri canlı önizlemede anlık görüp duyabilmelidir.
+- **Coder Ajanı Direktifi (`apps/desktop/src/components/channels/` & `studio/`):**
+  1. `channelTypes.ts` & `studioShared.tsx`: `SubtitleStyleConfig`, `ChannelShortsTemplate` (`bgmPath`, `templateDna`), `TemplateSlotItem` (`sfx`, `sfxVolume`, `mediaOffsetSec`) ve `AudioMix` (`bgm`, `sfx`, `duckLevel`, `suppressVocals`, `bgmOffsetSec`, `bgmFadeIn`, `bgmFadeOut`) tiplerini güncelle (`any` / `[key: string]: unknown` yasak!).
+  2. `StudioStyleStatsTabs.tsx` (`3. Altyazı & Ses`):
+     - **Pro Altyazı Stüdyosu:** `1 Kelime / 2-3 Kelime / Tam Cümle` butonları, `BÜYÜK HARF` kutucuğu, `Aktif Kelime Rengi` seçici, `Kontur Kalınlığı (px)` + `Kutu Opaklık (%)` kaydırıcıları ve **`Eski Altyazıyı Kapat (Maske Bandı)`** anahtarı.
+     - **3-Kanal Gerçek Zamanlı Mikser:** `Konuşma (TTS)` seviye/hız, `Bağımsız BGM` (`pickMediaFile(['mp3','wav','m4a'])` ile ses seçme + seviye + Auto-Duck % + Kaldır), `Geçiş SFX` seviyesi & `Tüm Geçişlere Ata`, `Orijinal Şablon Sesi` + `Vokal Bastırıcı` onay kutusu.
+  3. `StudioSceneInspector.tsx` (`2. Sahne & FX`): Her sahne için `Geçiş SFX` açılır listesi (`Yok / Whoosh / Pop / Impact / Glitch / Riser`) ve video medya için `Başlangıç Kırpma (sn)` alanı.
+  4. `StudioPreviewStage.tsx` & `ShortsProductionStudio.tsx`:
+     - **Gerçek Zamanlı Çok Kanallı Oynatım:** `<audio ref={bgmRef}>` (Auto-Ducking uygulanmış dinamik ses seviyesi ve `mix.speed` uyumu!) + sahne geçiş anında çalışan `sfxRef` çalar (`GET /api/v1/channels/sfx-pack` üzerinden yerel dosya URL'si).
+     - **9:16 Tuval:** `maskSourceCaption` aktifse `yPct` hizasında yarı-saydam koyu maske bandı, çok-kelimeli öbekleme ve aktif kelime renk vurgusu (`activeColor`) canlı önizlenir.
+  5. `StudioTimeline.tsx`:
+     - Alt Timeline'ı maketteki **5 Katmanlı NLE Zaman Çizelgesine** yükselt: `Görsel`, `Geçiş / SFX` (SFX rozetli turuncu işaretçiler), `Altyazı`, `Konuşma (TTS)`, `BGM & SFX` katmanları.
+     - Üst barda **`Sese Hizala`**, **`✂ Böl`** (aktif sahneyi ortadan bölüp yeni sahne ekler) ve seçili sahne için `-0.5s / +0.5s` süre uzatma/kısaltma kontrollerini ekle.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `result-player.test.tsx` ve `studio-helpers.test.ts` içine Pro Altyazı ayarları (`wordsPerCue`, `maskSourceCaption`), BGM/SFX mikser güncellemeleri ve Timeline sahne bölme / `Sese Hizala` birim testlerini ekle.
+  - `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run && uv run python tools/security/static_audit.py` -> `PASS`.
+  - `pnpm --filter desktop build` -> Raw JS `<= 500.0 KB`, Gzip `<= 150.0 KB`.
+
+---
+
+# HAFTA 11 (OTOPİLOT & TERSİNE MÜHENDİSLİK DNA'SI): PROTOTİPTEN TEK TIKLA ŞABLONA ÜZERİNE YAZMA
+
+### GÖREV 11.1 — Gerçek Tersine Mühendislik DNA Çıkarımı (`deconstruct_template_video` v2)
+- **Coder Ajanı Direktifi (`services/core/hustler/api/routes/channel_media.py`):**
+  1. `deconstruct_template_video` (ve `from-url`) çalışırken `template_dna` çıkarımı yap: `avg_cut_sec`, `cuts_count`, transkriptten hesaplanan `wpm` (`words_per_cue` önerisi), `has_audio`, ve 3 örnek kareden Gemini Vision (anahtar tanımlıysa) veya deterministik Shorts safe-zone tahmininden `detected_caption_y_pct`, `caption_box_mode`, `has_burned_captions` üret.
+  2. Klonlanan şablon veritabanına bu çıkarılan `template_dna` ve uyumlu `subtitle_style` (ve örnek `sfx` geçişleri) ile kaydedilsin.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `tests/test_channels.py` içine URL/dosya klonlamada `template_dna` alanlarının doldurulduğunu ve Gemini anahtarı yokken deterministik fallback DNA üretildiğini doğrulayan test ekle.
+
+---
+
+### GÖREV 11.2 — Kanal Medya / B-Roll / BGM Havuzu (`channel_media_assets`) API ve Arayüzü
+- **Coder Ajanı Direktifi:**
+  1. `services/core/hustler/api/routes/channel_media.py`: `GET /api/v1/channels/{channel_id}/assets`, `POST /api/v1/channels/{channel_id}/assets` (yerel yol `source_path` + `asset_kind` + `label` + `tags`), `DELETE /api/v1/channels/{channel_id}/assets/{asset_id}` uç noktalarını ekle (`_validate_media_upload` yol/uzantı güvenlik kalkanıyla).
+  2. `apps/desktop/src/components/channels/ChannelTemplatesTab.tsx` (veya hafif alt bileşen `ChannelMediaPoolCard.tsx`, `< 450` satır): Şablonlar sekmesinde kullanıcının kanalına tek tıkla B-Roll video/görsel ve BGM müzik ekleyip silebileceği **Kanal Medya & Müzik Havuzu** alanını oluştur.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `tests/test_channels.py` ve `tsc -b` + `vitest` -> `PASS`.
+
+---
+
+### GÖREV 11.3 — Prototipten "Otopilot Üzerine Yazma" Orkestratörü & Opsiyonel Gemini AI Görsel Üretimi
+- **Mimari Gerekçe:** Kullanıcı Prototip ekranında bir fikri (veya Shorts'u) seçtiğinde, beğendiği bir şablonu seçip tek tıkla senaryoyu, sahne promptlarını, seslendirmeyi, sahne sürelerini, BGM/SFX'i ve medya/görselleri otomatik üzerine yazarak **oynatılabilir hazır Stüdyo** elde etmelidir. (Ekstra Gemini API key zorunlu değildir; varsa opsiyonel AI görsel üretimi sunulur.)
+- **Coder Ajanı Direktifi:**
+  1. `services/core/hustler/api/routes/channel_autopilot.py` (yeni modüler rota; `channels.py` içine `include_router` ile bağla, `C901 <= 10`):
+     - `POST /api/v1/channels/{channel_id}/autopilot` (`AutopilotRequest`: `topic`, `hook`, `source_url`, `template_id`, `mode`, `voice_id`, `bgm_asset_id`, `auto_assign_sfx`, `generate_images: bool = False`):
+       1. `template_id` seçiliyse şablonun ritim, stil, BGM ve SFX ayarlarını kopyalayan yeni bir çalışma şablonu (veya `source_url` verilmiş + `clone_source=True` ise URL klon şablonu) oluşturur.
+       2. Şablonun kesim sayısına ve sürelerine göre tüm sahneleri yeni `topic`/`hook` üzerine sıfırdan yazar (`_generate_mathematical_storyboard` / LLM).
+       3. `TTS` üretir ve slot `start_sec`/`end_sec` sınırlarını gerçek konuşma süresine göre orantılı kalibre eder + `AssDocument` `.ass` dosyasını oluşturur.
+       4. `broll` modunda boş slotları: önce `generate_images=True` ve `GEMINI_API_KEY` varsa opsiyonel Gemini Imagen API ile 9:16 PNG üreterek; yoksa `channel_media_assets` içindeki `broll_video`/`broll_image` havuzundan döndürerek (o da boşsa sahne başlığı + prompt özetli deterministik 9:16 koyu stüdyo kart PNG'si diske yazarak!) otomatik doldurur — böylece tek tık sonrası Render hemen hazırdır!
+  2. `apps/desktop/src/components/channels/ChannelWorkspaceCards.tsx` (`ProtoCard`), `ChannelPrototypesTab.tsx` & `ChannelsScreen.tsx`:
+     - `ProtoCard` üzerine **`Otopilot Üret`** düğmesi + temiz şablon/mod/BGM seçim modalı ekle (`GEMINI_API_KEY` varsa opsiyonel `"AI Görsel Üret"` kutucuğu göster, yoksa gizle/opsiyonel tut).
+     - `main.py` ve `ARCHITECTURE_MAP.md` içine yeni modülü kaydet.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `tests/test_channels.py` (veya `tests/test_autopilot.py`) içinde: API anahtarsız otopilot çağrısının şablon ritmi + TTS + kalibreli kesimler + havuz/kart medyası ile tam dolu şablon döndürdüğünü doğrula.
+  - Tüm 9 derleyici, güvenlik (`static_audit.py`), test (`cargo test`, `pytest`, `vitest`), ve `vite build` + `run_bench.py` (`Raw JS <= 500.0 KB`, `Gzip <= 150.0 KB`) kapılarının %100 yeşil olduğunu doğrula.

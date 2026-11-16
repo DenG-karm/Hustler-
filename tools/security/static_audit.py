@@ -10,6 +10,7 @@ Denetim Alanları:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
@@ -233,6 +234,41 @@ def audit_loopback_isolation(repo_root: Path = REPO_ROOT) -> list[str]:
     return errors
 
 
+_TS_FORBIDDEN_RE = re.compile(r":\s*any\b|\bas\s+any\b|@ts-ignore|\[key:\s*string\]:\s*unknown")
+
+
+@dataclass(frozen=True)
+class AuditCheckResult:
+    """Tekil statik güvenlik denetiminin sonuç kaydı."""
+
+    passed: bool
+    errors: list[str]
+
+
+def _scan_ts_file(ts_file: Path, src_dir: Path) -> list[str]:
+    rel = ts_file.relative_to(src_dir)
+    if rel.parts[0] == "test" or ts_file.name.endswith((".test.ts", ".test.tsx")):
+        return []
+    hits: list[str] = []
+    for idx, line in enumerate(ts_file.read_text(encoding="utf-8").splitlines(), start=1):
+        match = _TS_FORBIDDEN_RE.search(line)
+        if match:
+            hits.append(f"apps/desktop/src/{rel.as_posix()}:{idx}: Yasaklı TypeScript kalıbı ({match.group(0).strip()})")
+    return hits
+
+
+def audit_frontend_type_contracts(repo_root: Path = REPO_ROOT) -> AuditCheckResult:
+    """apps/desktop/src üretim TypeScript dosyalarında any, @ts-ignore ve indeks imzası yasağını denetler."""
+    src_dir = repo_root / "apps" / "desktop" / "src"
+    if not src_dir.exists():
+        return AuditCheckResult(passed=False, errors=[f"Frontend kaynak dizini bulunamadı: {src_dir}"])
+    errors: list[str] = []
+    for pattern in ("*.ts", "*.tsx"):
+        for ts_file in src_dir.rglob(pattern):
+            errors.extend(_scan_ts_file(ts_file, src_dir))
+    return AuditCheckResult(passed=not errors, errors=errors)
+
+
 # =============================================================================
 # Ana Koşucu ve CLI Arayüzü
 # =============================================================================
@@ -241,6 +277,7 @@ def run_all_audits(repo_root: Path = REPO_ROOT) -> tuple[bool, dict[str, list[st
         "Tauri CSP ve İzin Denetimi": audit_tauri_csp_and_permissions(repo_root),
         "Çapraz Dil IPC İzin Eşleşmesi": audit_ipc_command_match(repo_root),
         "Sidecar Loopback İzolasyonu": audit_loopback_isolation(repo_root),
+        "Frontend Tip Kontratları": audit_frontend_type_contracts(repo_root).errors,
     }
     all_passed = all(len(errs) == 0 for errs in results.values())
     return all_passed, results

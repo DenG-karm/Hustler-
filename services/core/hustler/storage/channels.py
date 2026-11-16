@@ -18,6 +18,78 @@ logger = structlog.get_logger()
 CHANNEL_LINKED_TABLES: tuple[str, ...] = ("scripts", "discovery_videos")
 
 
+def _default_audio_mix() -> dict[str, int | float | bool]:
+    return {
+        "template": 80,
+        "voice": 100,
+        "speed": 1.0,
+        "bgm": 35,
+        "sfx": 80,
+        "duck_level": 0.2,
+        "suppress_vocals": False,
+        "bgm_offset_sec": 0.0,
+        "bgm_fade_in": 0.4,
+        "bgm_fade_out": 0.8,
+    }
+
+
+def _parse_audio_mix(raw: object) -> dict[str, int | float | bool]:
+    base = _default_audio_mix()
+    if raw is None or not str(raw).strip():
+        return base
+    try:
+        loaded = json.loads(str(raw))
+    except Exception:
+        return base
+    if not isinstance(loaded, dict):
+        return base
+    for key in ("template", "voice", "bgm", "sfx"):
+        val = loaded.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            base[key] = max(0, min(100, int(val)))
+    for key in ("speed", "duck_level", "bgm_offset_sec", "bgm_fade_in", "bgm_fade_out"):
+        val = loaded.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            base[key] = float(val)
+    if "suppress_vocals" in loaded:
+        base["suppress_vocals"] = _parse_optional_bool(loaded.get("suppress_vocals"), False)
+    return base
+
+
+def _parse_subtitle_style(raw: object) -> Optional[dict[str, object]]:
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        loaded = json.loads(str(raw))
+    except Exception:
+        return None
+    if isinstance(loaded, dict) and loaded:
+        return {str(k): v for k, v in loaded.items()}
+    return None
+
+
+def _parse_template_dna(raw: object) -> dict[str, object]:
+    if raw is None or not str(raw).strip():
+        return {}
+    try:
+        loaded = json.loads(str(raw))
+    except Exception:
+        return {}
+    if isinstance(loaded, dict):
+        return {str(k): v for k, v in loaded.items()}
+    return {}
+
+
+def _parse_optional_bool(raw: object, default: bool = True) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    return str(raw).strip().lower() not in {"0", "false", "no", ""}
+
+
 @dataclass
 class ChannelTemplate:
     id: str
@@ -34,6 +106,13 @@ class ChannelTemplate:
     rendered_output_path: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
+    mode: Optional[str] = None
+    audio_mix: dict[str, int | float | bool] = field(default_factory=_default_audio_mix)
+    subtitle_style: Optional[dict[str, object]] = None
+    has_original_audio: bool = True
+    auto_ducking: bool = True
+    bgm_path: str = ""
+    template_dna: dict[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -51,6 +130,39 @@ class ChannelTemplate:
             "rendered_output_path": self.rendered_output_path,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "mode": self.mode,
+            "audio_mix": dict(self.audio_mix),
+            "subtitle_style": dict(self.subtitle_style) if self.subtitle_style is not None else None,
+            "has_original_audio": self.has_original_audio,
+            "auto_ducking": self.auto_ducking,
+            "bgm_path": self.bgm_path,
+            "template_dna": dict(self.template_dna),
+        }
+
+
+@dataclass
+class ChannelMediaAsset:
+    id: str
+    channel_id: str
+    asset_kind: str
+    label: str
+    file_path: str
+    tags: list[str] = field(default_factory=list)
+    duration_sec: float = 0.0
+    has_audio: bool = False
+    created_at: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "channel_id": self.channel_id,
+            "asset_kind": self.asset_kind,
+            "label": self.label,
+            "tags": list(self.tags),
+            "file_path": self.file_path,
+            "duration_sec": self.duration_sec,
+            "has_audio": self.has_audio,
+            "created_at": self.created_at,
         }
 
 
@@ -67,6 +179,8 @@ class Channel:
     created_at: float
     metrics: dict[str, int | float] = field(default_factory=_empty_metrics)
     profile_json: Optional[str] = None
+    ai_summary: str = ""
+    ai_chat_json: str = "[]"
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -77,6 +191,8 @@ class Channel:
             "created_at": self.created_at,
             "metrics": dict(self.metrics),
             "profile_json": self.profile_json,
+            "ai_summary": self.ai_summary,
+            "ai_chat_json": self.ai_chat_json,
         }
 
 
@@ -116,8 +232,22 @@ class ChannelRepository:
         finally:
             await reader.close()
 
+    async def _migrate_columns(
+        self, table_name: str, migrations: tuple[tuple[str, str], ...]
+    ) -> None:
+        cols = await self._table_columns(table_name)
+        for col_name, col_def in migrations:
+            if col_name not in cols:
+                try:
+                    await self.db.execute_write(
+                        f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def};"
+                    )
+                    logger.info("sqlite_column_migrated", table=table_name, column=col_name)
+                except sqlite3.OperationalError:
+                    pass
+
     async def init_table(self) -> None:
-        """channels tablosunu başlatır ve bağlı tablolara channel_id göçünü güvenle uygular."""
+        """channels tablosunu başlatır ve bağlı tablolara idempotent sütun göçlerini uygular."""
         await self.db.execute_write(
             """
             CREATE TABLE IF NOT EXISTS channels (
@@ -125,22 +255,34 @@ class ChannelRepository:
                 name TEXT NOT NULL,
                 channel_url TEXT NOT NULL,
                 description TEXT NOT NULL,
-                created_at REAL NOT NULL
+                created_at REAL NOT NULL,
+                profile_json TEXT,
+                ai_summary TEXT NOT NULL DEFAULT '',
+                ai_chat_json TEXT NOT NULL DEFAULT '[]'
             );
             """
         )
         await self.db.execute_write(
             "CREATE INDEX IF NOT EXISTS idx_channels_created ON channels(created_at DESC);"
         )
+        await self._migrate_columns(
+            "channels",
+            (
+                ("profile_json", "TEXT"),
+                ("ai_summary", "TEXT NOT NULL DEFAULT ''"),
+                ("ai_chat_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ),
+        )
 
-        channels_cols = await self._table_columns("channels")
-        if "profile_json" not in channels_cols:
-            try:
-                await self.db.execute_write(
-                    "ALTER TABLE channels ADD COLUMN profile_json TEXT;"
-                )
-            except sqlite3.OperationalError:
-                pass
+        await self.db.execute_write(
+            """
+            CREATE TABLE IF NOT EXISTS ai_chat_sessions (
+                scope_id TEXT PRIMARY KEY,
+                chat_json TEXT NOT NULL DEFAULT '[]',
+                updated_at REAL NOT NULL
+            );
+            """
+        )
 
         await self.db.execute_write(
             """
@@ -171,29 +313,16 @@ class ChannelRepository:
         )
 
         for table in CHANNEL_LINKED_TABLES:
-            cols = await self._table_columns(table)
-            if "channel_id" not in cols:
-                try:
-                    await self.db.execute_write(
-                        f"ALTER TABLE {table} ADD COLUMN channel_id TEXT;"
-                    )
-                    logger.info("channel_column_migrated", table=table)
-                except sqlite3.OperationalError:
-                    pass
+            await self._migrate_columns(table, (("channel_id", "TEXT"),))
 
-        try:
-            await self.db.execute_write(
-                "CREATE INDEX IF NOT EXISTS idx_scripts_channel ON scripts(channel_id);"
-            )
-        except sqlite3.OperationalError:
-            pass
-
-        try:
-            await self.db.execute_write(
-                "CREATE INDEX IF NOT EXISTS idx_discovery_channel ON discovery_videos(channel_id);"
-            )
-        except sqlite3.OperationalError:
-            pass
+        for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS idx_scripts_channel ON scripts(channel_id);",
+            "CREATE INDEX IF NOT EXISTS idx_discovery_channel ON discovery_videos(channel_id);",
+        ):
+            try:
+                await self.db.execute_write(idx_sql)
+            except sqlite3.OperationalError:
+                pass
 
         await self.db.execute_write(
             """
@@ -211,12 +340,49 @@ class ChannelRepository:
                 ass_path TEXT NOT NULL DEFAULT '',
                 rendered_output_path TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                mode TEXT NOT NULL DEFAULT '',
+                audio_mix_json TEXT NOT NULL DEFAULT '{"template":80,"voice":100,"speed":1.0}',
+                subtitle_style_json TEXT NOT NULL DEFAULT '',
+                has_original_audio INTEGER NOT NULL DEFAULT 1,
+                auto_ducking INTEGER NOT NULL DEFAULT 1,
+                bgm_path TEXT NOT NULL DEFAULT '',
+                template_dna_json TEXT NOT NULL DEFAULT '{}'
+            );
+            """
+        )
+        await self._migrate_columns(
+            "channel_templates",
+            (
+                ("mode", "TEXT NOT NULL DEFAULT ''"),
+                ("audio_mix_json", "TEXT NOT NULL DEFAULT '{\"template\":80,\"voice\":100,\"speed\":1.0}'"),
+                ("subtitle_style_json", "TEXT NOT NULL DEFAULT ''"),
+                ("has_original_audio", "INTEGER NOT NULL DEFAULT 1"),
+                ("auto_ducking", "INTEGER NOT NULL DEFAULT 1"),
+                ("bgm_path", "TEXT NOT NULL DEFAULT ''"),
+                ("template_dna_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ),
+        )
+        await self.db.execute_write(
+            "CREATE INDEX IF NOT EXISTS idx_templates_channel ON channel_templates(channel_id, created_at DESC);"
+        )
+        await self.db.execute_write(
+            """
+            CREATE TABLE IF NOT EXISTS channel_media_assets (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                asset_kind TEXT NOT NULL,
+                label TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                file_path TEXT NOT NULL,
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                has_audio INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
             );
             """
         )
         await self.db.execute_write(
-            "CREATE INDEX IF NOT EXISTS idx_templates_channel ON channel_templates(channel_id, created_at DESC);"
+            "CREATE INDEX IF NOT EXISTS idx_assets_channel_kind ON channel_media_assets(channel_id, asset_kind, created_at DESC);"
         )
 
     async def create(
@@ -250,7 +416,12 @@ class ChannelRepository:
         reader = await self.db.get_reader()
         try:
             async with reader.execute(
-                "SELECT id, name, channel_url, description, created_at FROM channels ORDER BY created_at DESC, rowid DESC;"
+                """
+                SELECT id, name, channel_url, description, created_at,
+                       COALESCE(ai_summary, ''), COALESCE(ai_chat_json, '[]')
+                FROM channels
+                ORDER BY created_at DESC, rowid DESC;
+                """
             ) as cursor:
                 rows = await cursor.fetchall()
         finally:
@@ -262,6 +433,8 @@ class ChannelRepository:
                 channel_url=str(r[2]),
                 description=str(r[3]),
                 created_at=float(str(r[4])),
+                ai_summary=str(r[5] or ""),
+                ai_chat_json=str(r[6] or "[]"),
             )
             for r in rows
         ]
@@ -298,7 +471,8 @@ class ChannelRepository:
             SELECT c.id, c.name, c.channel_url, c.description, c.created_at,
                    COALESCE(s.script_count, 0) AS total_scripts,
                    COALESCE(d.research_count, 0) AS total_research,
-                   ROUND(COALESCE(d.avg_score, 0.0), 1) AS avg_viral_score
+                   ROUND(COALESCE(d.avg_score, 0.0), 1) AS avg_viral_score,
+                   COALESCE(c.ai_summary, ''), COALESCE(c.ai_chat_json, '[]')
             FROM channels c
             LEFT JOIN (
                 SELECT channel_id, COUNT(*) AS script_count
@@ -334,6 +508,8 @@ class ChannelRepository:
                 description=str(r[3]),
                 created_at=float(str(r[4])),
                 metrics=metrics,
+                ai_summary=str(r[8] or ""),
+                ai_chat_json=str(r[9] or "[]"),
             )
             result.append(ChannelMetricPair((channel, metrics)))
         return result
@@ -342,10 +518,12 @@ class ChannelRepository:
         """Belirtilen kimliğe sahip kanalı döndürür, yoksa None."""
         cols = await self._table_columns("channels")
         select_profile = ", profile_json" if "profile_json" in cols else ", NULL"
+        select_ai_summary = ", COALESCE(ai_summary, '')" if "ai_summary" in cols else ", ''"
+        select_ai_chat = ", COALESCE(ai_chat_json, '[]')" if "ai_chat_json" in cols else ", '[]'"
         reader = await self.db.get_reader()
         try:
             async with reader.execute(
-                f"SELECT id, name, channel_url, description, created_at{select_profile} FROM channels WHERE id = ?;",
+                f"SELECT id, name, channel_url, description, created_at{select_profile}{select_ai_summary}{select_ai_chat} FROM channels WHERE id = ?;",
                 (channel_id,),
             ) as cursor:
                 row = await cursor.fetchone()
@@ -355,6 +533,8 @@ class ChannelRepository:
             return None
         metrics = await self.get_metrics(channel_id)
         prof_val = str(row[5]) if len(row) > 5 and row[5] is not None else None
+        ai_sum = str(row[6] or "") if len(row) > 6 else ""
+        ai_chat = str(row[7] or "[]") if len(row) > 7 else "[]"
         return Channel(
             id=str(row[0]),
             name=str(row[1]),
@@ -363,7 +543,67 @@ class ChannelRepository:
             created_at=float(str(row[4])),
             metrics=metrics,
             profile_json=prof_val,
+            ai_summary=ai_sum,
+            ai_chat_json=ai_chat,
         )
+
+    async def update_channel(
+        self,
+        channel_id: str,
+        *,
+        ai_summary: Optional[str] = None,
+        ai_chat_json: Optional[str] = None,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> Optional[Channel]:
+        """Kanal üstverilerini ve AI özet/sohbet geçmişini günceller."""
+        ex = await self.get_by_id(channel_id)
+        if ex is None:
+            return None
+        await self.db.execute_write(
+            """
+            UPDATE channels
+            SET name = ?, description = ?, ai_summary = ?, ai_chat_json = ?
+            WHERE id = ?;
+            """,
+            (
+                self._pick(name, ex.name),
+                self._pick(description, ex.description),
+                self._pick(ai_summary, ex.ai_summary),
+                self._pick(ai_chat_json, ex.ai_chat_json),
+                channel_id,
+            ),
+        )
+        return await self.get_by_id(channel_id)
+
+    async def get_ai_chat_scope(self, scope_id: str) -> str:
+        """Kanal-dışı veya global AI sohbet oturumunun JSON kaydını döndürür."""
+        reader = await self.db.get_reader()
+        try:
+            async with reader.execute(
+                "SELECT chat_json FROM ai_chat_sessions WHERE scope_id = ?;",
+                (scope_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+                return str(row[0] or "[]") if row else "[]"
+        except sqlite3.OperationalError:
+            return "[]"
+        finally:
+            await reader.close()
+
+    async def save_ai_chat_scope(self, scope_id: str, chat_json: str) -> str:
+        """Global AI sohbet oturumunun JSON kaydını SQLite'a yazar."""
+        await self.db.execute_write(
+            """
+            INSERT INTO ai_chat_sessions (scope_id, chat_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(scope_id) DO UPDATE SET
+                chat_json = excluded.chat_json,
+                updated_at = excluded.updated_at;
+            """,
+            (scope_id, chat_json, time.time()),
+        )
+        return chat_json
 
     async def save_profile(self, channel_id: str, profile_json: str) -> bool:
         """Kanalın profil JSON verisini kaydeder."""
@@ -448,10 +688,22 @@ class ChannelRepository:
             (channel_id,),
         )
         await self.db.execute_write(
+            "DELETE FROM channel_media_assets WHERE channel_id = ?;",
+            (channel_id,),
+        )
+        await self.db.execute_write(
             "DELETE FROM channels WHERE id = ?;",
             (channel_id,),
         )
         return True
+
+    _TPL_SELECT_COLS = (
+        "id, channel_id, title, base_video_path, duration_sec, "
+        "slots_json, narration_script, subtitle_cues_json, voice_id, "
+        "audio_path, ass_path, rendered_output_path, created_at, updated_at, "
+        "mode, audio_mix_json, subtitle_style_json, has_original_audio, auto_ducking, "
+        "bgm_path, template_dna_json"
+    )
 
     @staticmethod
     def _row_to_template(r: Sequence[object]) -> ChannelTemplate:
@@ -465,6 +717,14 @@ class ChannelRepository:
             cues = [c for c in cues_raw if isinstance(c, dict)] if isinstance(cues_raw, list) else []
         except Exception:
             cues = []
+        raw_mode = str(r[14] or "").strip() if len(r) > 14 and r[14] is not None else ""
+        mode_val = raw_mode if raw_mode in {"blueprint", "broll"} else None
+        mix_val = _parse_audio_mix(r[15]) if len(r) > 15 else _default_audio_mix()
+        sub_style_val = _parse_subtitle_style(r[16]) if len(r) > 16 else None
+        has_orig_val = _parse_optional_bool(r[17], True) if len(r) > 17 else True
+        auto_duck_val = _parse_optional_bool(r[18], True) if len(r) > 18 else True
+        bgm_val = str(r[19] or "") if len(r) > 19 and r[19] is not None else ""
+        dna_val = _parse_template_dna(r[20]) if len(r) > 20 else {}
         return ChannelTemplate(
             id=str(r[0]),
             channel_id=str(r[1]),
@@ -480,6 +740,13 @@ class ChannelRepository:
             rendered_output_path=str(r[11] or ""),
             created_at=float(str(r[12]) if r[12] is not None else 0.0),
             updated_at=float(str(r[13]) if r[13] is not None else 0.0),
+            mode=mode_val,
+            audio_mix=mix_val,
+            subtitle_style=sub_style_val,
+            has_original_audio=has_orig_val,
+            auto_ducking=auto_duck_val,
+            bgm_path=bgm_val,
+            template_dna=dna_val,
         )
 
     @staticmethod
@@ -496,17 +763,32 @@ class ChannelRepository:
         narration_script: str = "",
         voice_id: str = "21m00Tcm4TlvDq8ikWAM",
         template_id: Optional[str] = None,
+        mode: Optional[str] = None,
+        audio_mix: Optional[dict[str, int | float | bool]] = None,
+        subtitle_style: Optional[dict[str, object]] = None,
+        has_original_audio: bool = True,
+        auto_ducking: bool = True,
+        bgm_path: str = "",
+        template_dna: Optional[dict[str, object]] = None,
     ) -> ChannelTemplate:
         tid = template_id or f"tpl_{uuid.uuid4().hex[:10]}"
         now = time.time()
         clean_slots = slots or []
+        eff_mode = mode if mode in {"blueprint", "broll"} else None
+        eff_mix = dict(_default_audio_mix())
+        if audio_mix is not None:
+            eff_mix.update(audio_mix)
+        sub_style_json = json.dumps(subtitle_style, ensure_ascii=False) if subtitle_style else ""
+        eff_dna = dict(template_dna) if template_dna is not None else {}
         await self.db.execute_write(
             """
             INSERT INTO channel_templates (
                 id, channel_id, title, base_video_path, duration_sec,
                 slots_json, narration_script, subtitle_cues_json, voice_id,
-                audio_path, ass_path, rendered_output_path, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, '', '', '', ?, ?);
+                audio_path, ass_path, rendered_output_path, created_at, updated_at,
+                mode, audio_mix_json, subtitle_style_json, has_original_audio, auto_ducking,
+                bgm_path, template_dna_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 tid,
@@ -519,6 +801,13 @@ class ChannelRepository:
                 voice_id,
                 now,
                 now,
+                eff_mode or "",
+                json.dumps(eff_mix, ensure_ascii=False),
+                sub_style_json,
+                1 if has_original_audio else 0,
+                1 if auto_ducking else 0,
+                bgm_path,
+                json.dumps(eff_dna, ensure_ascii=False),
             ),
         )
         return ChannelTemplate(
@@ -532,16 +821,21 @@ class ChannelRepository:
             voice_id=voice_id,
             created_at=now,
             updated_at=now,
+            mode=eff_mode,
+            audio_mix=eff_mix,
+            subtitle_style=dict(subtitle_style) if subtitle_style else None,
+            has_original_audio=has_original_audio,
+            auto_ducking=auto_ducking,
+            bgm_path=bgm_path,
+            template_dna=eff_dna,
         )
 
     async def list_templates(self, channel_id: str) -> list[ChannelTemplate]:
         reader = await self.db.get_reader()
         try:
             async with reader.execute(
-                """
-                SELECT id, channel_id, title, base_video_path, duration_sec,
-                       slots_json, narration_script, subtitle_cues_json, voice_id,
-                       audio_path, ass_path, rendered_output_path, created_at, updated_at
+                f"""
+                SELECT {self._TPL_SELECT_COLS}
                 FROM channel_templates
                 WHERE channel_id = ?
                 ORDER BY created_at DESC, rowid DESC;
@@ -559,10 +853,8 @@ class ChannelRepository:
         reader = await self.db.get_reader()
         try:
             async with reader.execute(
-                """
-                SELECT id, channel_id, title, base_video_path, duration_sec,
-                       slots_json, narration_script, subtitle_cues_json, voice_id,
-                       audio_path, ass_path, rendered_output_path, created_at, updated_at
+                f"""
+                SELECT {self._TPL_SELECT_COLS}
                 FROM channel_templates
                 WHERE id = ? AND channel_id = ?;
                 """,
@@ -589,17 +881,36 @@ class ChannelRepository:
         audio_path: Optional[str] = None,
         ass_path: Optional[str] = None,
         rendered_output_path: Optional[str] = None,
+        mode: Optional[str] = None,
+        audio_mix: Optional[dict[str, int | float | bool]] = None,
+        subtitle_style: Optional[dict[str, object]] = None,
+        has_original_audio: Optional[bool] = None,
+        auto_ducking: Optional[bool] = None,
+        bgm_path: Optional[str] = None,
+        template_dna: Optional[dict[str, object]] = None,
     ) -> Optional[ChannelTemplate]:
         ex = await self.get_template(channel_id, template_id)
         if ex is None:
             return None
         now = time.time()
+        next_mode = mode if mode in {"blueprint", "broll"} else ex.mode
+        next_mix = dict(ex.audio_mix)
+        if audio_mix is not None:
+            next_mix.update(audio_mix)
+        next_sub_style = dict(subtitle_style) if subtitle_style is not None else ex.subtitle_style
+        next_has_orig = has_original_audio if has_original_audio is not None else ex.has_original_audio
+        next_duck = auto_ducking if auto_ducking is not None else ex.auto_ducking
+        next_bgm = self._pick(bgm_path, ex.bgm_path)
+        next_dna = dict(template_dna) if template_dna is not None else ex.template_dna
         await self.db.execute_write(
             """
             UPDATE channel_templates
             SET title = ?, duration_sec = ?, slots_json = ?, narration_script = ?,
                 subtitle_cues_json = ?, voice_id = ?, audio_path = ?, ass_path = ?,
-                rendered_output_path = ?, updated_at = ?
+                rendered_output_path = ?, updated_at = ?,
+                mode = ?, audio_mix_json = ?, subtitle_style_json = ?,
+                has_original_audio = ?, auto_ducking = ?,
+                bgm_path = ?, template_dna_json = ?
             WHERE id = ? AND channel_id = ?;
             """,
             (
@@ -613,6 +924,13 @@ class ChannelRepository:
                 self._pick(ass_path, ex.ass_path),
                 self._pick(rendered_output_path, ex.rendered_output_path),
                 now,
+                next_mode or "",
+                json.dumps(next_mix, ensure_ascii=False),
+                json.dumps(next_sub_style, ensure_ascii=False) if next_sub_style else "",
+                1 if next_has_orig else 0,
+                1 if next_duck else 0,
+                next_bgm,
+                json.dumps(next_dna, ensure_ascii=False),
                 template_id,
                 channel_id,
             ),
@@ -626,5 +944,82 @@ class ChannelRepository:
         await self.db.execute_write(
             "DELETE FROM channel_templates WHERE id = ? AND channel_id = ?;",
             (template_id, channel_id),
+        )
+        return True
+
+    async def add_media_asset(
+        self,
+        channel_id: str,
+        asset_kind: str,
+        label: str,
+        file_path: str,
+        tags: Optional[list[str]] = None,
+        duration_sec: float = 0.0,
+        has_audio: bool = False,
+        asset_id: Optional[str] = None,
+    ) -> ChannelMediaAsset:
+        aid = asset_id or f"ast_{uuid.uuid4().hex[:10]}"
+        now = time.time()
+        clean_tags = [t.strip() for t in (tags or []) if t.strip()]
+        await self.db.execute_write(
+            """
+            INSERT INTO channel_media_assets (
+                id, channel_id, asset_kind, label, tags_json, file_path, duration_sec, has_audio, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (aid, channel_id, asset_kind.strip(), label.strip(), json.dumps(clean_tags, ensure_ascii=False), file_path.strip(), float(duration_sec), 1 if has_audio else 0, now),
+        )
+        return ChannelMediaAsset(
+            id=aid, channel_id=channel_id, asset_kind=asset_kind.strip(), label=label.strip(),
+            file_path=file_path.strip(), tags=clean_tags, duration_sec=float(duration_sec), has_audio=bool(has_audio), created_at=now,
+        )
+
+    async def list_media_assets(
+        self, channel_id: str, asset_kind: Optional[str] = None
+    ) -> list[ChannelMediaAsset]:
+        where = "WHERE channel_id = ? AND asset_kind = ?" if asset_kind else "WHERE channel_id = ?"
+        params: tuple[object, ...] = (channel_id, asset_kind) if asset_kind else (channel_id,)
+        reader = await self.db.get_reader()
+        try:
+            async with reader.execute(
+                f"SELECT id, channel_id, asset_kind, label, tags_json, file_path, duration_sec, has_audio, created_at FROM channel_media_assets {where} ORDER BY created_at DESC, rowid DESC;",
+                params,
+            ) as cursor:
+                rows = await cursor.fetchall()
+        except sqlite3.OperationalError:
+            return []
+        finally:
+            await reader.close()
+        assets: list[ChannelMediaAsset] = []
+        for r in rows:
+            try:
+                raw_tags = json.loads(str(r[4] or "[]"))
+                tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+            except Exception:
+                tags = []
+            assets.append(
+                ChannelMediaAsset(
+                    id=str(r[0]), channel_id=str(r[1]), asset_kind=str(r[2]), label=str(r[3]),
+                    tags=tags, file_path=str(r[5]), duration_sec=float(str(r[6] or 0.0)),
+                    has_audio=_parse_optional_bool(r[7], False), created_at=float(str(r[8] or 0.0)),
+                )
+            )
+        return assets
+
+    async def delete_media_asset(self, channel_id: str, asset_id: str) -> bool:
+        reader = await self.db.get_reader()
+        try:
+            async with reader.execute(
+                "SELECT 1 FROM channel_media_assets WHERE id = ? AND channel_id = ?;",
+                (asset_id, channel_id),
+            ) as cursor:
+                exists = await cursor.fetchone()
+        finally:
+            await reader.close()
+        if not exists:
+            return False
+        await self.db.execute_write(
+            "DELETE FROM channel_media_assets WHERE id = ? AND channel_id = ?;",
+            (asset_id, channel_id),
         )
         return True

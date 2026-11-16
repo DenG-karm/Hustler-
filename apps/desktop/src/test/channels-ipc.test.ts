@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { tauriIpcClient, type ChannelItem, type ChannelCreatePayload } from '../lib/ipc'
+import { tauriIpcClient, openExternalUrl, normalizeYouTubeExternalUrl, type ChannelItem, type ChannelCreatePayload } from '../lib/ipc'
 import { isProxyRouteAllowed, validateProxyRoute } from '../lib/securityGuard'
 
 describe('Channel IPC ve Proxy İzin Listesi Testleri', () => {
@@ -89,5 +89,15 @@ describe('Channel IPC ve Proxy İzin Listesi Testleri', () => {
     const deleteRes = await tauriIpcClient.deleteChannel('chn_test_id')
     expect(spy).toHaveBeenCalledWith('DELETE', '/api/v1/channels/chn_test_id')
     expect(deleteRes.body.status).toBe('deleted')
+  })
+
+  it('openExternalUrl tarayıcı ortamında window.open ile noopener açmalıdır', async () => {
+    expect(normalizeYouTubeExternalUrl('@test_kanal')).toBe('https://www.youtube.com/@test_kanal')
+    expect(normalizeYouTubeExternalUrl('youtube.com/@test_kanal')).toBe('https://youtube.com/@test_kanal')
+    expect(normalizeYouTubeExternalUrl('http://youtube.com/@test_kanal')).toBe('https://youtube.com/@test_kanal')
+
+    const winOpenSpy = vi.spyOn(window, 'open').mockImplementation(() => null)
+    await openExternalUrl('https://www.youtube.com/shorts/xyz789')
+    expect(winOpenSpy).toHaveBeenCalledWith('https://www.youtube.com/shorts/xyz789', '_blank', 'noopener,noreferrer')
   })
 })

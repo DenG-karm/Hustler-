@@ -1,32 +1,41 @@
 # HUSTLER FILE & CONTRACT MAP (READ THIS INSTEAD OF SCANNING REPO)
 
-## Backend (Python 3.12 / FastAPI / SQLite WAL)
-- `services/core/hustler/main.py`: App lifespan, `app.state.db`, `app.state.channel_repo`, router registration.
-- `services/core/hustler/db/engine.py`: `Database` class (`get_reader()`, `execute_write()`, `executemany_write()`).
-- `services/core/hustler/storage/channels.py`: `ChannelRepository(db)` — `init_table` (`channels` & `channel_templates`), `create`, `list_all_with_metrics`, `get_metrics`, `delete`, `record_research`, and template CRUD (`create_template`, `list_templates`, `get_template`, `update_template`, `delete_template`).
-- `services/core/hustler/storage/scripts.py`: `ScriptRepository(db)` — `save_script`, `get_script`, `channel_id` relational linking.
-- `services/core/hustler/services/channel_stats.py`: `fetch_channel_live_stats(url, refresh)` & `infer_channel_niche_query` — yt-dlp/HTML parser (`channel_total_videos`, `channel_total_views`, real published date maps for `/videos` and `/shorts`), automatic live niche benchmark search, 30-min in-memory cache.
-- `services/core/hustler/services/channel_analytics.py`: `compute_channel_analytics(videos, shorts)` — Pandas/NumPy rolling mean, trend slope, format distribution, viral multiplier (`outliers`), and view tier histogram (`view_tiers`).
-- `services/core/hustler/discovery/service.py`: `run_ytdlp_topic_discovery` (`_search_youtube_ytdlp_sync`) & `fallback_discovery` — live yt-dlp YouTube topic search with SQLite cache fallback.
-- `services/core/hustler/api/routes/channels.py`: `/api/v1/channels` (GET, POST), `/{id}` (GET, DELETE), `/{id}/live-stats` (GET), `/{id}/templates` (GET, POST), `/{id}/templates/{tpl_id}/update` (POST), `/{id}/templates/{tpl_id}/analyze` (POST), `/{id}/templates/{tpl_id}/render` (POST), `/{id}/templates/{tpl_id}` (DELETE).
-- `services/core/hustler/api/routes/discovery.py`: `/api/v1/discovery/run` (accepts `channel_id`, uses live yt-dlp search when `YOUTUBE_API_KEY` is absent).
-- `services/core/hustler/api/routes/pipeline.py`: `/api/v1/pipeline/script` (accepts `channel_id`), `/api/v1/pipeline/chat` & `/api/v1/assistant/chat` (Hustler AI assistant).
+## Backend (Python 3.12 / FastAPI / SQLite WAL / Strict Mypy)
+- `services/core/hustler/main.py`: App lifespan, `app.state.db`, `app.state.channel_repo`, router registration, RFC 7807 error handler.
+- `services/core/hustler/db/engine.py`: `Database` class (`get_reader()`, `execute_write()`, `executemany_write()`, idempotent SQLite migrations).
+- `services/core/hustler/contracts/base.py`: `StrictContractMixin` (`TypeAdapter` validate/dump/schema for `@pydantic.dataclasses.dataclass`, zero `BaseModel` / zero `Any`).
+- `services/core/hustler/contracts/models.py`: Strict API & domain dataclasses (`@pydantic.dataclasses.dataclass` + `StrictContractMixin`).
+- `services/core/hustler/storage/channels.py`: `ChannelRepository(db)` — `channels` & `channel_templates` persistence (including `audio_mix_json`, `mode`, `subtitle_style`, `has_original_audio`, `auto_ducking`, `ai_summary`, `ai_chat_json`).
+- `services/core/hustler/storage/scripts.py`: `ScriptRepository(db)` — script CRUD & `channel_id` relational linking.
+- `services/core/hustler/services/channel_stats.py`: `fetch_channel_live_stats`, `infer_channel_niche_query` — live yt-dlp/HTML analytics & 30-min cache.
+- `services/core/hustler/services/channel_analytics.py`: `compute_channel_analytics` — rolling mean, trend slope, viral multipliers, view tier histogram.
+- `services/core/hustler/generators/timeline_compiler.py`: `TimelineCompiler`, `SlotClip`, `AudioMixSpec` — multi-scene `broll`/`blueprint` FFmpeg AST compiler & `GraphValidator`.
+- `services/core/hustler/api/routes/channels.py`: Modular channel router coordinator (`/api/v1/channels`) aggregating `media_router`, `storyboard_router`, `render_router`.
+  - `channel_schemas.py`: Request/response dataclasses, `to_channel_response`, `get_channel_repo`, voice constants.
+  - `channel_media.py`: Media ingestion, template assets, and `get_or_build_channel_profile`.
+  - `channel_storyboard.py`: AI storyboard analysis (`_generate_mathematical_storyboard`, `SHOT_SPECS`) & slot regeneration.
+  - `channel_render.py`: Preview & final MP4 render endpoints using `TimelineCompiler`.
+- `services/core/hustler/api/routes/discovery.py`: `/api/v1/discovery/run` (`channel_id` aware, live yt-dlp search + SQLite fallback).
+- `services/core/hustler/api/routes/pipeline.py`: `/api/v1/pipeline/script`, TTS/audio, and `/api/v1/pipeline/chat` & `/api/v1/assistant/chat`.
 
-## Desktop Shell & Security Proxy (Tauri Rust)
-- `apps/desktop/src-tauri/src/lib.rs`: `is_route_allowed(route)` IPC proxy firewall, sidecar lifecycle via Windows Job Object.
+## Desktop Shell & Security Proxy (Tauri Rust + Win32 Native Bridge)
+- `apps/desktop/src-tauri/src/lib.rs`: `is_route_allowed(route)` IPC proxy firewall, sidecar lifecycle via Windows Job Object, native Win32 commands (`pick_media_file`, `save_output_file`, `copy_text_native`).
 - `apps/desktop/src/lib/securityGuard.ts`: Zero-Network CSP trap, `ALLOWED_IPC_COMMANDS`, `ALLOWED_PROXY_ROUTE_PREFIXES`.
-- `apps/desktop/src/lib/ipc.ts`: `tauriIpcClient` (`listChannels`, `createChannel`, `getChannelDetail`, `deleteChannel`, `proxyRequest`).
+- `apps/desktop/src/lib/ipc.ts`: `tauriIpcClient` (`listChannels`, `createChannel`, `getChannelDetail`, `deleteChannel`, `proxyRequest`, native dialog/clipboard bridges).
 
-## Frontend State & UI Studio (React + Zustand)
+## Frontend State & Tek Stüdyo Modular UI (`< 450` lines/file)
+- `apps/desktop/src/assets/HustlerLogo.png`: Single palette-optimized (`< 30 KB`) logo used by `Sidebar.tsx` and `ColdStartSplash.tsx`.
 - `apps/desktop/src/store/flowTypes.ts`: Strict TS models (`ChannelItem`, `ChannelCreatePayload`, `ChannelLiveStats`, `DiscoveryItem`).
 - `apps/desktop/src/store/flowStore.ts`: Combined Zustand store (`channelSlice`, `discoverySlice`, `scriptSlice`, `renderSlice`).
-- `apps/desktop/src/store/slices/channelSlice.ts`: Channel state (`channels`, `activeChannelId`, `flowChannelId`) & `selectIdeaFromChannelAndStartFlow()`.
-- `apps/desktop/src/components/channels/ChannelsScreen.tsx`: 4-Tab Studio UI (Left: Profile & AI Persona; Right: Benchmarks, Growth Trends, Paginated/Searchable/Outlier Archive Tables, Shorts Video Templates Vitrini with Hover Cover Player & Classic Template Editor Workspace [Left: Sample Reference Video, Center: Active 9:16 Template + Overlay & Subtitle Canvas, Bottom 1: Photo/Video Timeline Layer Slots, Bottom 2: AI Subtitle Analyzer & ElevenLabs Voice/Reels Renderer]).
-- `apps/desktop/src/components/channels/globalPrototypes.ts`: Real-data transformer mapping live `niche_benchmarks`, `videos`/`shorts`, and `channelIdeas` to prototype cards (zero hardcoded/mock items).
+- `apps/desktop/src/components/channels/`:
+  - `ChannelsScreen.tsx`: Tek Stüdyo shell integrating channel sidebar, templates/prototypes tabs, and workspace cards.
+  - `channelTypes.ts`, `useChannelTemplates.ts`: Template state hook & typed studio interfaces.
+  - `ChannelProfileSidebar.tsx`, `ChannelWorkspaceCards.tsx`, `ChannelTemplatesTab.tsx`, `ChannelPrototypesTab.tsx`, `DraggableChannelCard.tsx`.
+  - `studio/`: Modular `ShortsProductionStudio.tsx` split into `StudioHeader.tsx`, `StudioPreviewStage.tsx`, `StudioTimeline.tsx`, `StudioSceneInspector.tsx`, `StudioScriptTab.tsx`, `StudioStyleStatsTabs.tsx`, `studioShared.tsx`.
 - `apps/desktop/src/components/assistant/HustlerAiWidget.tsx`: Multi-thread persistent AI chat panel with fullscreen expansion (`isExpanded`) and mouse drag resize.
-- `apps/desktop/src/components/channels/channelMetadata.ts`: Channel niche profiles, system prompts, audience tone mappings, and `deriveFallbackAnalytics` (with `outliers` & `view_tiers`).
-- `apps/desktop/src/components/channels/charts/`: `ChannelTrendChart.tsx` (SVG line/slope), `ChannelDistributionChart.tsx` (SVG donut, Viral Multiplier `Nx` bars, and View Tier histogram).
+- `apps/desktop/src/components/channels/charts/`: `ChannelTrendChart.tsx`, `ChannelDistributionChart.tsx`.
 
-## CI/CD Gates & Quality Budgets
-- `tools/bench/run_bench.py`: K-804 Budget Gate (Frontend JS <= 550KB raw / <= 150KB gzip, SQLite queue, AST compilation).
-- `tools/security/static_audit.py`: K-805 Security Gate (CSP Level 3, IPC allowlist matching, `127.0.0.1` loopback isolation).
+## CI/CD Gates, SLA & Quality Budgets
+- `tools/bench/run_bench.py`: K-804 Budget Gate (Frontend JS `<= 500.0 KB` raw / `<= 150.0 KB` gzip, SQLite queue, AST compilation).
+- `tools/security/run_security_gate.py` & `tools/security/static_audit.py`: K-805 Security & License Gate (CSP Level 3, IPC allowlist, `127.0.0.1` loopback isolation).
+- `tools/release/timed_runs.py` & `tools/release/verify_v1_release.py`: K-807 5-run real 6-scene 30 sn Shorts SLA benchmark (`<= 900.0s`) and v1.0.0 release verification gate.

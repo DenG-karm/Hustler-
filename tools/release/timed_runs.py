@@ -1,15 +1,14 @@
 """5 Kronometreli Koşu Motoru (tools/release/timed_runs.py).
 
-5 farklı gerçekçi konu için uçtan uca üretim hattını çalıştıran asenkron ölçüm motoru:
+5 farklı gerçekçi konu için 6 sahneli, TTS sesli, 30-60 saniyelik gerçek Shorts
+kurgusu (TimelineCompiler) ile uçtan uca üretim hattını çalıştırır:
 1. Keşif (Discovery) - Yerel SQLite youtube_cache ve deterministik şablon
-2. Senaryo & İddia Doğrulama (Script & Claim Verification) - Pydantic kuralları ve ScriptRepository
-3. Ses/Zamanlama (Audio & Timing Synthesis / Normalization) - Gerçek WAV disk G/Ç ve dalga başlığı doğrulama
-4. Medya/Slot Hazırlığı (Media & Slot Preparation) - AssDocument .ass ve FFmpeg lavfi kare üretimi
-5. Önizleme (Preview Generation & Verification) - Gerçek FFmpeg 540x960 MP4 derleme
-6. Final Render & QC (Final Render & Quality Control) - Gerçek FFmpeg 1080x1920 MP4 derleme ve QC
+2. Senaryo & İddia Doğrulama (Script & Claim Verification) - 6 sahneli senaryo ve ClaimMarker
+3. TTS & Zamanlama (Audio & Timing Synthesis / Normalization) - TTSPort ile 30 sn WAV + WordTiming
+4. Medya/Slot Hazırlığı (Media & Slot Preparation) - AssDocument .ass + 6 görsel katman
+5. Önizleme (Preview Generation & Verification) - TimelineCompiler DRAFT (540x960) 30 sn MP4
+6. Final Render & QC (Final Render & Quality Control) - TimelineCompiler FINAL (1080x1920) 30 sn MP4 + ffprobe QC
 
-Her adımın süresini (time.perf_counter) ayrı ayrı ve toplam süreyi ölçer.
-Medyan, Ortalama ve p95 sürelerini hesaplar.
 Bütçe Kuralı: Medyan süre <= 15 dakika (900.000 ms).
 Sonuçlar tools/release/timed_runs_report.json dosyasına yazılır.
 """
@@ -30,6 +29,7 @@ import sys
 import tempfile
 import time
 import wave
+import zlib
 
 # Proje kök dizinini ekle
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -40,14 +40,14 @@ from services.core.hustler.api.routes.pipeline import DeterministicLocalLLMPort,
 from services.core.hustler.db.engine import Database  # noqa: E402
 from services.core.hustler.discovery.service import fallback_discovery  # noqa: E402
 from services.core.hustler.domain.models.profile import RenderProfile  # noqa: E402
-from services.core.hustler.domain.models.template import RenderConfig, SafeZone, TemplateSpec  # noqa: E402
-from services.core.hustler.generators.ffmpeg_compiler import FFmpegCompiler  # noqa: E402
 from services.core.hustler.generators.graph_validator import GraphValidator  # noqa: E402
 from services.core.hustler.generators.script_generator import ScriptGenerator  # noqa: E402
 from services.core.hustler.generators.subtitle_generator import AssDocument, SubtitleStyle  # noqa: E402
+from services.core.hustler.generators.timeline_compiler import AudioMixSpec, SlotClip, TimelineCompiler  # noqa: E402
 from services.core.hustler.generators.visual_prompts import VisualPromptCompiler  # noqa: E402
 from services.core.hustler.infrastructure.timecode import SceneSynchronizer, TimeCode  # noqa: E402
 from services.core.hustler.infrastructure.timestamp_normalizer import WordTiming  # noqa: E402
+from services.core.hustler.infrastructure.tts_port import TTSPort  # noqa: E402
 from services.core.hustler.storage.jobs import JobRepository, JobStatus  # noqa: E402
 from services.core.hustler.storage.scripts import ScriptRepository  # noqa: E402
 from services.core.hustler.validation.claims import ClaimMarker, ScriptStatusDecider  # noqa: E402
@@ -61,6 +61,20 @@ RUN_TOPICS: list[str] = [
 ]
 
 MEDIAN_BUDGET_MS: float = 900_000.0  # 15 dakika
+SHORTS_SCENE_COUNT = 6
+SHORTS_SCENE_DURATION_SEC = 5.0
+SHORTS_TOTAL_DURATION_SEC = SHORTS_SCENE_COUNT * SHORTS_SCENE_DURATION_SEC  # 30.0 sn
+
+SCENE_PALETTES: tuple[tuple[int, int, int], ...] = (
+    (18, 28, 48),
+    (36, 22, 54),
+    (16, 48, 52),
+    (48, 28, 18),
+    (24, 42, 32),
+    (38, 24, 38),
+)
+SCENE_TRANSITIONS: tuple[str, ...] = ("crossfade", "whip", "zoom", "fade_black", "pop", "crossfade")
+SCENE_MOTIONS: tuple[str, ...] = ("hud_glow", "none", "hud_scan", "none", "hud_glow", "none")
 
 
 @dataclass
@@ -105,6 +119,70 @@ class TimedRunsReport:
     runs: list[SingleRunResult]
 
 
+class _OfflineTTSSynthesizer(TTSPort):
+    """Ağsız SLA ölçümü için deterministik 30 saniyelik TTSPort sentezleyicisi."""
+
+    def __init__(self, base_freq_hz: float, duration_sec: float = SHORTS_TOTAL_DURATION_SEC) -> None:
+        self.base_freq_hz = base_freq_hz
+        self.duration_sec = duration_sec
+        self.total_chars_processed = 0
+
+    async def generate_audio_stream(self, text: str, output_path: str, voice_id: str) -> None:
+        _ = voice_id
+        sample_rate = 44100
+        one_sec = bytearray()
+        for i in range(sample_rate):
+            envelope = 0.55 + 0.45 * math.sin(2.0 * math.pi * 3.0 * (i / sample_rate))
+            sample = int(32767.0 * 0.25 * envelope * math.sin(2.0 * math.pi * self.base_freq_hz * (i / sample_rate)))
+            one_sec.extend(struct.pack("<h", sample))
+
+        whole_seconds = int(self.duration_sec)
+        with wave.open(output_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            for _ in range(whole_seconds):
+                wf.writeframes(one_sec)
+            rem_samples = int(sample_rate * (self.duration_sec - whole_seconds))
+            if rem_samples > 0:
+                wf.writeframes(one_sec[: rem_samples * 2])
+
+        self.total_chars_processed += len(text)
+
+    async def generate_audio_with_timing(
+        self, text: str, output_path: str, voice_id: str
+    ) -> list[WordTiming]:
+        await self.generate_audio_stream(text, output_path, voice_id)
+        words = [w.strip(".,!?;:") for w in text.split() if w.strip(".,!?;:")]
+        if not words:
+            words = ["Hustler", "Shorts", "Analiz"]
+        total_ms = int(self.duration_sec * 1000)
+        slot_ms = max(180, total_ms // len(words))
+        timings: list[WordTiming] = []
+        for idx, word in enumerate(words):
+            start_ms = min(total_ms - 120, idx * slot_ms)
+            end_ms = min(total_ms, start_ms + max(100, slot_ms - 30))
+            timings.append(WordTiming(word=word, start_ms=start_ms, end_ms=end_ms))
+        return timings
+
+    def get_total_chars_processed(self) -> int:
+        return self.total_chars_processed
+
+
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+
+def _write_solid_png(path: Path, rgb: tuple[int, int, int], width: int = 128, height: int = 224) -> None:
+    """Harici süreç açmadan FFmpeg -loop 1 girişi için saf RGB PNG katman plakası yazar."""
+    row = b"\x00" + bytes(rgb) * width
+    raw = zlib.compress(row * height, level=1)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    data = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", raw) + _png_chunk(b"IEND", b"")
+    path.write_bytes(data)
+
+
 def calculate_p95(values: list[float]) -> float:
     """95. yüzdelik (p95) hesaplar."""
     if not values:
@@ -117,36 +195,69 @@ def calculate_p95(values: list[float]) -> float:
     return round(s[lo] * (1.0 - weight) + s[hi] * weight, 2)
 
 
-async def execute_e2e_run(run_idx: int, topic: str, db: Database, workdir: Path) -> SingleRunResult:
-    """Tek bir konu için 6 adımlı uçtan uca üretim hattını gerçek disk G/Ç ve FFmpeg ile çalıştırır."""
-    run_t0 = time.perf_counter()
-    steps = RunStepMeasurement()
-    details: dict[str, object] = {}
+def _validate_and_run_ffmpeg(
+    cmd: list[str], out_path: Path, min_bytes: int, creationflags: int, label: str
+) -> int:
+    fc_idx = cmd.index("-filter_complex")
+    graph_lines = cmd[fc_idx + 1].split(";")
+    map_args = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-map"]
+    GraphValidator.validate_graph(graph_lines, map_args)
 
-    run_dir = workdir / f"run_{run_idx}"
-    run_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, creationflags=creationflags)
+    assert proc.returncode == 0, f"FFmpeg {label} hatası: {proc.stderr.decode(errors='replace')}"
+    assert out_path.is_file(), f"{label} diske yazılamadı!"
+    size = out_path.stat().st_size
+    assert size > min_bytes, f"{label} boyutu yetersiz ({size} bayt)!"
+    assert b"ftyp" in out_path.read_bytes()[:64], f"{label} geçerli MP4 konteyneri değil!"
+    return size
 
-    creationflags = 0x08000000 if sys.platform == "win32" else 0
 
-    # -------------------------------------------------------------------------
-    # Adım 1: Keşif (Discovery) - Yerel SQLite ve Kurtarma Hattı
-    # -------------------------------------------------------------------------
-    t_step = time.perf_counter()
-    discovery_res = await fallback_discovery(db, topic)
-    steps.discovery_ms = round((time.perf_counter() - t_step) * 1000.0, 3)
+def _probe_video_duration(video_path: Path, creationflags: int) -> float | None:
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(video_path),
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, creationflags=creationflags)
+    if res.returncode != 0:
+        return None
+    try:
+        return float(res.stdout.decode(errors="replace").strip())
+    except ValueError:
+        return None
 
-    raw_results = discovery_res.get("results")
-    items = raw_results if isinstance(raw_results, list) else []
-    assert len(items) > 0, "Keşif sonucu boş döndü!"
-    selected_idea = items[0]
-    assert isinstance(selected_idea, dict)
-    idea_title = str(selected_idea.get("title", f"{topic} Viral"))
-    idea_hook = str(selected_idea.get("hook", f"{topic} sırrı!"))
-    details["idea_title"] = idea_title
 
-    # -------------------------------------------------------------------------
-    # Adım 2: Senaryo & İddia Doğrulama (ScriptGenerator + VisualPromptCompiler + ClaimMarker)
-    # -------------------------------------------------------------------------
+def _build_six_scene_narrations(topic: str, idea_hook: str, base_lines: list[str]) -> list[str]:
+    defaults = [
+        idea_hook,
+        base_lines[0] if base_lines else f"{topic} temel mekanizması saniyeler içinde değişiyor.",
+        f"{topic} tarafında gözden kaçan kritik veri noktaları ortaya çıktı.",
+        f"Sektör liderleri {topic} yatırımını neden hızlandırıyor?",
+        f"Günlük hayatta {topic} etkisini göreceğiniz üç ana alan.",
+        base_lines[-1] if len(base_lines) > 1 else f"{topic} analizini kaydetmeyi ve takip etmeyi unutmayın.",
+    ]
+    return defaults[:SHORTS_SCENE_COUNT]
+
+
+def _build_six_scene_slots(media_paths: list[Path]) -> list[SlotClip]:
+    slots: list[SlotClip] = []
+    for idx, media_path in enumerate(media_paths):
+        start_sec = idx * SHORTS_SCENE_DURATION_SEC
+        slots.append(
+            SlotClip(
+                start_sec=start_sec,
+                end_sec=start_sec + SHORTS_SCENE_DURATION_SEC,
+                layout="fullscreen",
+                transition=SCENE_TRANSITIONS[idx],
+                motion=SCENE_MOTIONS[idx],
+                media=(str(media_path),),
+            )
+        )
+    return slots
+
+
+async def _prepare_script_step(
+    run_idx: int, topic: str, idea_title: str, idea_hook: str, db: Database
+) -> tuple[str, list[str], str, float]:
     t_step = time.perf_counter()
     script_id = f"scr_timed_{run_idx}"
     local_llm = DeterministicLocalLLMPort(topic=topic, title=idea_title)
@@ -154,14 +265,13 @@ async def execute_e2e_run(run_idx: int, topic: str, db: Database, workdir: Path)
         template=_default_pipeline_template(),
         context=f"Konu: {topic} | Başlık: {idea_title}",
     )
-    scene_narrations = [
-        script_doc.hook or idea_hook,
-        script_doc.body[0] if script_doc.body else f"{topic} analizi.",
-        script_doc.cta,
-    ]
+    scene_narrations = _build_six_scene_narrations(topic, idea_hook, [script_doc.hook, *script_doc.body, script_doc.cta])
     compiled_prompts = await VisualPromptCompiler(local_llm).compile_prompts(scene_narrations)
-    prompt_map = {int(c["scene_index"]): str(c["final_prompt"]) for c in compiled_prompts}
-
+    prompt_map = {
+        int(idx_val): str(c["final_prompt"])
+        for c in compiled_prompts
+        if isinstance((idx_val := c.get("scene_index")), (int, str))
+    }
     scenes: list[dict[str, object]] = [
         {"order": idx + 1, "narration": text, "visual_prompt": prompt_map.get(idx, f"Visual {topic}")}
         for idx, text in enumerate(scene_narrations)
@@ -171,86 +281,51 @@ async def execute_e2e_run(run_idx: int, topic: str, db: Database, workdir: Path)
         {"id": "claim_1", "text": f"{topic} verileri bilimsel araştırmalara dayanır.", "verified": True},
         {"id": "claim_2", "text": "Metin yanıltıcı içerik barındırmaz.", "verified": True},
     ]
-
-    # İddia güvenliği doğrulaması
     claim_report = await ClaimMarker(local_llm).verify_claims(full_text)
-    status = ScriptStatusDecider.get_final_status(claim_report)
-    assert status == "APPROVED", "Senaryo güvenlik testini geçemedi!"
+    assert ScriptStatusDecider.get_final_status(claim_report) == "APPROVED", "Senaryo güvenlik testini geçemedi!"
 
-    # Senaryo veritabanı kaydı
     script_repo = ScriptRepository(db)
     await script_repo.save(
-        script_id=script_id,
-        title=idea_title,
-        full_text=full_text,
-        scenes=scenes,
-        claims=claims,
-        is_approved=True,
+        script_id=script_id, title=idea_title, full_text=full_text, scenes=scenes, claims=claims, is_approved=True
     )
     saved_rec = await script_repo.get(script_id)
     assert saved_rec is not None and saved_rec.is_approved is True, "Senaryo veritabanından doğrulanamadı!"
+    return script_id, scene_narrations, full_text, round((time.perf_counter() - t_step) * 1000.0, 3)
 
-    steps.script_and_claims_ms = round((time.perf_counter() - t_step) * 1000.0, 3)
-    details["script_id"] = script_id
 
-    # -------------------------------------------------------------------------
-    # Adım 3: Ses/Zamanlama (Audio & Timing Synthesis / Normalization) - GERÇEK WAV G/Ç
-    # -------------------------------------------------------------------------
+async def _prepare_tts_audio_step(
+    run_idx: int, script_id: str, full_text: str, run_dir: Path
+) -> tuple[Path, list[WordTiming], float, int, int, float]:
     t_step = time.perf_counter()
     audio_dir = run_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     wav_path = audio_dir / f"{script_id}_narration.wav"
 
-    # Gerçek 16-bit 44.1kHz PCM sinüs dalgası üretimi ve diske yazılması
-    sample_rate = 44100
-    duration_sec = 1.5
-    num_samples = int(sample_rate * duration_sec)
-    freq = 440.0 + (run_idx * 40.0)
-
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        pcm_data = bytearray()
-        for i in range(num_samples):
-            val = int(32767.0 * 0.35 * math.sin(2.0 * math.pi * freq * (i / sample_rate)))
-            pcm_data.extend(struct.pack("<h", val))
-        wf.writeframes(pcm_data)
-
-    # Diskteki dosyayı açarak dalga başlığı (RIFF/WAVE header) ve süre doğrulaması
+    tts = _OfflineTTSSynthesizer(base_freq_hz=440.0 + (run_idx * 40.0))
+    word_timings = await tts.generate_audio_with_timing(full_text, str(wav_path), voice_id="offline_tr_narrator")
     assert wav_path.is_file(), "WAV dosyası diske yazılamadı!"
     with wave.open(str(wav_path), "rb") as wf:
-        n_frames = wf.getnframes()
-        s_rate = wf.getframerate()
-        verified_audio_sec = n_frames / float(s_rate)
-        assert verified_audio_sec >= 1.4, "WAV başlık doğrulamasında süre yetersiz!"
+        verified_audio_sec = wf.getnframes() / float(wf.getframerate())
+        assert verified_audio_sec >= 29.9, f"Shorts ses süresi yetersiz: {verified_audio_sec:.2f} sn"
 
     total_audio_ms = int(verified_audio_sec * 1000)
-    sync_result = SceneSynchronizer.sync_scenes(total_audio_ms=total_audio_ms, scene_count=len(scenes))
-    assert len(sync_result) == len(scenes), "Sahne senkronizasyonu eksik!"
+    sync_result = SceneSynchronizer.sync_scenes(total_audio_ms=total_audio_ms, scene_count=SHORTS_SCENE_COUNT)
+    assert len(sync_result) == SHORTS_SCENE_COUNT, "6 sahne senkronizasyonu eksik!"
     total_frames = TimeCode.ms_to_frames(total_audio_ms)
     assert total_frames > 0, "Kare hesabı geçersiz!"
 
-    steps.audio_and_timing_ms = round((time.perf_counter() - t_step) * 1000.0, 3)
-    details["duration_sec"] = verified_audio_sec
-    details["total_frames"] = total_frames
-    details["wav_size_bytes"] = wav_path.stat().st_size
+    elapsed = round((time.perf_counter() - t_step) * 1000.0, 3)
+    return wav_path, word_timings, verified_audio_sec, total_frames, tts.get_total_chars_processed(), elapsed
 
-    # -------------------------------------------------------------------------
-    # Adım 4: Medya/Slot Hazırlığı (Media & Slot Preparation) - GERÇEK .ASS ve KARE G/Ç
-    # -------------------------------------------------------------------------
+
+def _prepare_media_and_slots_step(
+    script_id: str, word_timings: list[WordTiming], run_dir: Path
+) -> tuple[Path, list[SlotClip], int, float]:
     t_step = time.perf_counter()
     assets_dir = run_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. AssDocument ile gerçek .ass altyazı dosyası üret ve diske yaz
     ass_path = assets_dir / f"{script_id}_subtitles.ass"
-    first_word = topic.split()[0] if topic.split() else "Giriş"
-    word_timings = [
-        WordTiming(word=first_word, start_ms=0, end_ms=450),
-        WordTiming(word="Analizi", start_ms=500, end_ms=900),
-        WordTiming(word="Gelecek", start_ms=950, end_ms=1400),
-    ]
     ass_content = AssDocument.generate(
         word_timings,
         SubtitleStyle(
@@ -265,218 +340,131 @@ async def execute_e2e_run(run_idx: int, topic: str, db: Database, workdir: Path)
     ass_path.write_text(ass_content, encoding="utf-8")
     assert ass_path.is_file() and ass_path.stat().st_size > 0, ".ass dosyası diske yazılamadı!"
 
-    # 2. FFmpeg ile slot için gerçek görsel video klip (1080x1920 MP4) üret
-    slot_media_path = assets_dir / f"{topic.replace(' ', '_')}_scene1.mp4"
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-nostdin", "-hide_banner",
-            "-f", "lavfi", "-i", "color=c=0x1E1E2E:s=1080x1920:r=30:d=1.5",
-            "-c:v", "libx264", "-preset", "ultrafast",
-            str(slot_media_path),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=True,
-        creationflags=creationflags,
+    media_paths: list[Path] = []
+    for idx in range(SHORTS_SCENE_COUNT):
+        plate = assets_dir / f"scene_{idx + 1}.png"
+        _write_solid_png(plate, SCENE_PALETTES[idx % len(SCENE_PALETTES)])
+        media_paths.append(plate)
+
+    slots = _build_six_scene_slots(media_paths)
+    assert len(slots) == SHORTS_SCENE_COUNT, "6 slot hazırlanmadı!"
+    elapsed = round((time.perf_counter() - t_step) * 1000.0, 3)
+    return ass_path, slots, ass_path.stat().st_size, elapsed
+
+
+async def execute_e2e_run(run_idx: int, topic: str, db: Database, workdir: Path) -> SingleRunResult:
+    """Tek bir konu için 6 sahneli 30 sn Shorts üretim hattını çalıştırır."""
+    run_t0 = time.perf_counter()
+    steps = RunStepMeasurement()
+    run_dir = workdir / f"run_{run_idx}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    creationflags = 0x08000000 if sys.platform == "win32" else 0
+
+    t_disc = time.perf_counter()
+    discovery_res = await fallback_discovery(db, topic)
+    steps.discovery_ms = round((time.perf_counter() - t_disc) * 1000.0, 3)
+    raw_results = discovery_res.get("results")
+    items = raw_results if isinstance(raw_results, list) else []
+    assert len(items) > 0 and isinstance(items[0], dict), "Keşif sonucu boş döndü!"
+    idea_title = str(items[0].get("title", f"{topic} Viral"))
+    idea_hook = str(items[0].get("hook", f"{topic} sırrı!"))
+
+    script_id, _, full_text, steps.script_and_claims_ms = await _prepare_script_step(
+        run_idx, topic, idea_title, idea_hook, db
     )
-    assert slot_media_path.is_file() and slot_media_path.stat().st_size > 0, "Slot görseli üretilemedi!"
-
-    slot_assignments: list[dict[str, object]] = [
-        {"slot_id": "slot_intro_audio", "type": "audio", "required": True, "assigned_path": str(wav_path)},
-        {"slot_id": "slot_body_video1", "type": "video", "required": True, "assigned_path": str(slot_media_path)},
-        {"slot_id": "slot_subtitles", "type": "subtitle", "required": True, "assigned_path": str(ass_path)},
-    ]
-    all_required_filled = all(Path(str(s["assigned_path"])).is_file() for s in slot_assignments if s.get("required"))
-    assert all_required_filled, "Zorunlu slotlar diskte mevcut değil!"
-
-    # Render için katı şablon tanımı (TemplateSpec)
-    render_template = TemplateSpec(
-        name="TimedRunsTemplate",
-        target_duration_sec=30,
-        max_scenes=5,
-        allowed_tones=["dramatic", "informative"],
-        render_config=RenderConfig(
-            width=1080,
-            height=1920,
-            fps=30,
-            bg_color="#1E1E2E",
-            safe_zone=SafeZone(
-                margin_top=10,
-                margin_bottom=10,
-                margin_left=10,
-                margin_right=10,
-            ),
-        ),
+    wav_path, word_timings, audio_sec, total_frames, tts_chars, steps.audio_and_timing_ms = await _prepare_tts_audio_step(
+        run_idx, script_id, full_text, run_dir
+    )
+    ass_path, slots, ass_bytes, steps.media_and_slots_ms = _prepare_media_and_slots_step(
+        script_id, word_timings, run_dir
     )
 
-    steps.media_and_slots_ms = round((time.perf_counter() - t_step) * 1000.0, 3)
-    details["slots_count"] = len(slot_assignments)
-    details["ass_size_bytes"] = ass_path.stat().st_size
-    details["media_size_bytes"] = slot_media_path.stat().st_size
+    mix = AudioMixSpec(template_volume=0.0, voice_volume=1.0, duck=False, template_available=False)
 
-    # -------------------------------------------------------------------------
-    # Adım 5: Önizleme (Preview Generation & Verification) - GERÇEK FFmpegCompiler DRAFT & ASS BURN-IN
-    # -------------------------------------------------------------------------
-    t_step = time.perf_counter()
+    t_prev = time.perf_counter()
     preview_dir = run_dir / "preview"
     preview_dir.mkdir(parents=True, exist_ok=True)
     preview_path = preview_dir / f"{script_id}_preview.mp4"
-
-    cmd_preview = FFmpegCompiler.build_render_command(
-        template=render_template,
+    cmd_preview = TimelineCompiler(profile=RenderProfile.DRAFT).build(
+        slots=slots,
         audio_path=str(wav_path),
         ass_path=str(ass_path),
-        assets=[str(slot_media_path)],
         output_path=str(preview_path),
-        profile=RenderProfile.DRAFT,
-        duration_sec=1.5,
+        total_sec=SHORTS_TOTAL_DURATION_SEC,
+        mode="broll",
+        mix=mix,
     )
+    prev_size = _validate_and_run_ffmpeg(cmd_preview, preview_path, 1024, creationflags, "önizleme")
+    steps.preview_ms = round((time.perf_counter() - t_prev) * 1000.0, 3)
 
-    # Topolojik Graf Doğrulaması (GraphValidator)
-    fc_idx_prev = cmd_preview.index("-filter_complex")
-    graph_lines_prev = cmd_preview[fc_idx_prev + 1].split(";")
-    map_args_prev = [cmd_preview[i + 1] for i, a in enumerate(cmd_preview) if a == "-map"]
-    GraphValidator.validate_graph(graph_lines_prev, map_args_prev)
-
-    proc_prev = subprocess.run(
-        cmd_preview,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        creationflags=creationflags,
-    )
-    assert proc_prev.returncode == 0, f"FFmpeg önizleme hatası: {proc_prev.stderr.decode(errors='replace')}"
-    assert preview_path.is_file() and preview_path.stat().st_size > 0, "Önizleme dosyası diskte yok!"
-
-    # MP4 konteyner ftyp doğrulaması
-    prev_header = preview_path.read_bytes()[:64]
-    assert b"ftyp" in prev_header, "Önizleme geçerli bir MP4 konteyneri değil!"
-
-    steps.preview_ms = round((time.perf_counter() - t_step) * 1000.0, 3)
-    details["preview_size_bytes"] = preview_path.stat().st_size
-
-    # -------------------------------------------------------------------------
-    # Adım 6: Final Render & QC (Final Render & Quality Control) - GERÇEK FFmpegCompiler FINAL & ASS BURN-IN
-    # -------------------------------------------------------------------------
-    t_step = time.perf_counter()
+    t_final = time.perf_counter()
     renders_dir = run_dir / "renders"
     renders_dir.mkdir(parents=True, exist_ok=True)
-
     job_repo = JobRepository(db)
     job_id = await job_repo.create()
-    await job_repo.update(job_id, JobStatus.RENDERING, progress_pct=10, current_step="Filtergraph AST derlendi")
+    await job_repo.update(job_id, JobStatus.RENDERING, progress_pct=10, current_step="TimelineCompiler ast derlendi")
 
     final_output_path = renders_dir / f"{job_id}_final_output.mp4"
-
-    cmd_render = FFmpegCompiler.build_render_command(
-        template=render_template,
+    cmd_render = TimelineCompiler(profile=RenderProfile.FINAL).build(
+        slots=slots,
         audio_path=str(wav_path),
         ass_path=str(ass_path),
-        assets=[str(slot_media_path)],
         output_path=str(final_output_path),
-        profile=RenderProfile.FINAL,
-        duration_sec=1.5,
+        total_sec=SHORTS_TOTAL_DURATION_SEC,
+        mode="broll",
+        mix=mix,
     )
+    final_size = _validate_and_run_ffmpeg(cmd_render, final_output_path, 4096, creationflags, "final render")
+    probed_dur = _probe_video_duration(final_output_path, creationflags)
+    if probed_dur is not None:
+        assert 29.0 <= probed_dur <= 61.0, f"QC Shorts süresi beklenen 30-60 sn dışında: {probed_dur:.2f} sn"
 
-    # Topolojik Graf Doğrulaması (GraphValidator)
-    fc_idx_rend = cmd_render.index("-filter_complex")
-    graph_lines_rend = cmd_render[fc_idx_rend + 1].split(";")
-    map_args_rend = [cmd_render[i + 1] for i, a in enumerate(cmd_render) if a == "-map"]
-    GraphValidator.validate_graph(graph_lines_rend, map_args_rend)
-
-    proc_render = subprocess.run(
-        cmd_render,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        creationflags=creationflags,
-    )
-    assert proc_render.returncode == 0, f"FFmpeg final render hatası: {proc_render.stderr.decode(errors='replace')}"
-
-    # Kalite Kontrol (QC) denetimleri
-    assert final_output_path.is_file(), "final_output.mp4 diske yazılamadı!"
-    final_size = final_output_path.stat().st_size
-    assert final_size > 1024, f"final_output.mp4 boyutu çok küçük ({final_size} bayt)!"
-
-    final_header = final_output_path.read_bytes()[:64]
-    assert b"ftyp" in final_header, "final_output.mp4 geçerli bir MP4 konteyneri değil!"
-
-    # ffprobe ile ses/görüntü süre ve stream doğrulaması
-    probe_cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(final_output_path),
-    ]
-    probe_res = subprocess.run(
-        probe_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        creationflags=creationflags,
-    )
-    if probe_res.returncode == 0:
-        dur_str = probe_res.stdout.decode(errors="replace").strip()
-        try:
-            probed_dur = float(dur_str)
-            assert probed_dur >= 1.0, f"QC süresi yetersiz: {probed_dur} sn"
-            details["qc_probed_duration_sec"] = probed_dur
-        except ValueError:
-            pass
-
-    qc_passed = True
     await job_repo.update(
-        job_id,
-        JobStatus.COMPLETED,
-        progress_pct=100,
-        current_step="QC Onaylandı ve Tamamlandı",
+        job_id, JobStatus.COMPLETED, progress_pct=100, current_step="QC Onaylandı ve Tamamlandı",
         output_path=str(final_output_path),
     )
+    steps.final_render_and_qc_ms = round((time.perf_counter() - t_final) * 1000.0, 3)
 
-    steps.final_render_and_qc_ms = round((time.perf_counter() - t_step) * 1000.0, 3)
-    details["job_id"] = job_id
-    details["qc_passed"] = qc_passed
-    details["final_size_bytes"] = final_size
-
-    total_run_ms = round((time.perf_counter() - run_t0) * 1000.0, 3)
-
+    details: dict[str, object] = {
+        "idea_title": idea_title,
+        "script_id": script_id,
+        "job_id": job_id,
+        "scenes_count": len(slots),
+        "duration_sec": audio_sec,
+        "total_frames": total_frames,
+        "tts_chars_processed": tts_chars,
+        "wav_size_bytes": wav_path.stat().st_size,
+        "ass_size_bytes": ass_bytes,
+        "preview_size_bytes": prev_size,
+        "final_size_bytes": final_size,
+        "qc_probed_duration_sec": probed_dur,
+        "qc_passed": True,
+    }
     return SingleRunResult(
         run_index=run_idx,
         topic=topic,
-        total_ms=total_run_ms,
+        total_ms=round((time.perf_counter() - run_t0) * 1000.0, 3),
         steps_ms=steps,
         details=details,
     )
 
 
-async def run_timed_benchmark_suite(
-    output_path: Path,
-    quiet: bool = False,
-) -> tuple[bool, TimedRunsReport]:
-    """5 farklı konuyu gerçek disk G/Ç ve FFmpeg icrasıyla kronometreli olarak çalıştırır ve rapor üretir."""
+async def run_timed_benchmark_suite(output_path: Path, quiet: bool = False) -> tuple[bool, TimedRunsReport]:
+    """5 farklı konuyu 6 sahneli 30 sn Shorts kurgusuyla çalıştırır ve rapor üretir."""
     with tempfile.TemporaryDirectory() as td:
         work_dir = Path(td)
-        db_path = work_dir / "timed_runs.db"
-        db = Database(db_path)
+        db = Database(work_dir / "timed_runs.db")
         await db.init()
         await ScriptRepository(db).init_table()
         await JobRepository(db).init_table()
         await db.execute_write(
-            """
-            CREATE TABLE IF NOT EXISTS youtube_cache (
-                cache_key TEXT PRIMARY KEY,
-                response_json TEXT,
-                created_at REAL
-            )
-            """
+            "CREATE TABLE IF NOT EXISTS youtube_cache (cache_key TEXT PRIMARY KEY, response_json TEXT, created_at REAL)"
         )
-
         results: list[SingleRunResult] = []
         if not quiet:
             print("\n" + "=" * 80)
-            print("[INFO] HUSTLER UCTAN UCA 5 KRONOMETRELI KOSU MOTORU (GERCEK G/C & FFMPEG)")
+            print("[INFO] HUSTLER 5 KOSU SLA MOTORU (6 SAHNE / 30 SN SHORTS / TIMELINECOMPILER)")
             print("=" * 80)
-
         try:
             for idx, topic in enumerate(RUN_TOPICS, start=1):
                 if not quiet:
@@ -484,44 +472,33 @@ async def run_timed_benchmark_suite(
                 run_res = await execute_e2e_run(idx, topic, db, work_dir)
                 results.append(run_res)
                 if not quiet:
-                    print(f" Tamamlandi! ({run_res.total_ms:.2f} ms | Preview: {run_res.steps_ms.preview_ms:.2f} ms | Final Render & QC: {run_res.steps_ms.final_render_and_qc_ms:.2f} ms)")
+                    print(
+                        f" Tamamlandi! ({run_res.total_ms:.2f} ms | "
+                        f"Preview: {run_res.steps_ms.preview_ms:.2f} ms | "
+                        f"Final: {run_res.steps_ms.final_render_and_qc_ms:.2f} ms)"
+                    )
         finally:
             await db.close()
 
     total_durations = [r.total_ms for r in results]
     median_ms = round(float(statistics.median(total_durations)), 2)
-    mean_ms = round(float(statistics.mean(total_durations)), 2)
-    p95_ms = calculate_p95(total_durations)
-    min_ms = round(min(total_durations), 2)
-    max_ms = round(max(total_durations), 2)
     passed = median_ms <= MEDIAN_BUDGET_MS
-
-    # Adım ortalamaları
     step_keys = list(results[0].steps_ms.to_dict().keys())
-    step_averages: dict[str, float] = {}
-    for sk in step_keys:
-        vals = [getattr(r.steps_ms, sk) for r in results]
-        step_averages[sk] = round(float(statistics.mean(vals)), 2)
-
+    step_averages = {
+        sk: round(float(statistics.mean([getattr(r.steps_ms, sk) for r in results])), 2) for sk in step_keys
+    }
     summary = TimedRunsSummary(
         runs_count=len(results),
         median_ms=median_ms,
-        mean_ms=mean_ms,
-        p95_ms=p95_ms,
-        min_ms=min_ms,
-        max_ms=max_ms,
+        mean_ms=round(float(statistics.mean(total_durations)), 2),
+        p95_ms=calculate_p95(total_durations),
+        min_ms=round(min(total_durations), 2),
+        max_ms=round(max(total_durations), 2),
         budget_ms=MEDIAN_BUDGET_MS,
         passed=passed,
         generated_at=datetime.now(timezone.utc).isoformat(),
     )
-
-    report = TimedRunsReport(
-        summary=summary,
-        step_averages_ms=step_averages,
-        runs=results,
-    )
-
-    # JSON Raporunu Diske Yaz
+    report = TimedRunsReport(summary=summary, step_averages_ms=step_averages, runs=results)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     report_dict = {
         "summary": asdict(summary),
@@ -540,21 +517,9 @@ async def run_timed_benchmark_suite(
     output_path.write_text(json.dumps(report_dict, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if not quiet:
-        print("\n" + "-" * 80)
-        print("[RAPOR] 5 KOSU ZAMANLAMA VE ISTATISTIK RAPORU (GERCEK G/C & FFMPEG)")
         print("-" * 80)
-        print(f"Toplam Kosu Sayisi   : {summary.runs_count}")
-        print(f"Medyan Sure          : {summary.median_ms:.2f} ms (Butce: <= {summary.budget_ms:.0f} ms)")
-        print(f"Ortalama Sure        : {summary.mean_ms:.2f} ms")
-        print(f"p95 Sure             : {summary.p95_ms:.2f} ms")
-        print(f"Min / Max Sure       : {summary.min_ms:.2f} ms / {summary.max_ms:.2f} ms")
-        print(f"Durum                : {'[PASSED] BASARILI' if passed else '[FAILED] BUTCE ASILDI'}")
-        print("-" * 80)
-        print("Adim Basina Ortalama Sureler (Gercek G/C & FFmpeg):")
-        for step_name, avg_val in step_averages.items():
-            print(f"  * {step_name:<25}: {avg_val:>8.2f} ms")
-        print("-" * 80)
-        print(f"Rapor Kaydedildi     : {output_path}")
+        print(f"Medyan Sure: {summary.median_ms:.2f} ms (Butce: <= {summary.budget_ms:.0f} ms) -> {'[PASS]' if passed else '[FAIL]'}")
+        print(f"Rapor Kaydedildi: {output_path}")
         print("=" * 80 + "\n")
 
     return passed, report
@@ -563,14 +528,11 @@ async def run_timed_benchmark_suite(
 def main() -> None:
     parser = argparse.ArgumentParser(description="5 Kronometreli Koşu Motoru (tools/release/timed_runs.py)")
     parser.add_argument(
-        "--output",
-        type=Path,
-        default=REPO_ROOT / "tools" / "release" / "timed_runs_report.json",
+        "--output", type=Path, default=REPO_ROOT / "tools" / "release" / "timed_runs_report.json",
         help="Rapor JSON çıktı dosyası",
     )
     parser.add_argument("--quiet", action="store_true", help="Detaylı konsol çıktısını gizle")
     args = parser.parse_args()
-
     passed, _ = asyncio.run(run_timed_benchmark_suite(output_path=args.output, quiet=args.quiet))
     if not passed:
         sys.exit(1)

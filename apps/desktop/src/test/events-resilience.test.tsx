@@ -1,53 +1,113 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn().mockResolvedValue(undefined),
+  convertFileSrc: vi.fn((p: string) => p),
+}))
+
 import { App } from '../App'
-import { ThemeProvider } from '../theme/ThemeContext'
 import { useFlowStore } from '../store/flowStore'
-import { setIpcClient, resetIpcClient, type FlowIpcClient } from '../lib/ipc'
+import { setIpcClient, resetIpcClient, type FlowIpcClient, type ProxyResponse } from '../lib/ipc'
 import { setEventBridge, resetEventBridge } from '../lib/events'
 import {
+  clearMockListeners,
   mockEventBridge,
   emitMockEvent,
   emitMockConnectionState,
 } from './mockEvents'
 
 describe('K-703: Tauri Event System, Hard-Cancel ve Yeniden Bağlanma (Resilience) Testleri', () => {
+  let proxyRequestMock: ReturnType<typeof vi.fn<(method: string, path: string, body?: unknown) => Promise<ProxyResponse>>>
   let mockIpc: FlowIpcClient
-  let cancelCalledWith: string | null = null
+  let cancelledJobId: string | null = null
 
   beforeEach(() => {
     useFlowStore.getState().resetFlow()
     resetIpcClient()
+    clearMockListeners()
     setEventBridge(mockEventBridge)
-    cancelCalledWith = null
+    cancelledJobId = null
+
+    proxyRequestMock = vi.fn(async (method: string, path: string): Promise<ProxyResponse> => {
+      if (path === '/api/v1/channels/system-config') {
+        return {
+          status: 200,
+          body: {
+            gemini_configured: true,
+            gemini_masked: '***',
+            groq_configured: false,
+            groq_masked: '',
+            elevenlabs_configured: true,
+            elevenlabs_masked: '***',
+            ffmpeg_ready: true,
+            ffprobe_ready: true,
+            ytdlp_ready: true,
+          },
+        }
+      }
+      if (method === 'GET' && path === '/api/v1/channels/ch_1/templates') {
+        return {
+          status: 200,
+          body: {
+            templates: [
+              {
+                id: 'tpl_1',
+                title: 'Test Şablonu',
+                duration_sec: 15,
+                slots: [{ slot_id: 's1', label: 'Kanca', media_type: 'image', media_path: 'a.png', start_sec: 0, end_sec: 15 }],
+              },
+            ],
+            presets: [],
+            voices: [{ voice_id: 'v1', name: 'Rachel' }],
+          },
+        }
+      }
+      if (method === 'POST' && path.endsWith('/render-job')) {
+        return {
+          status: 202,
+          body: {
+            job_id: 'job_resilience_99',
+            profile: 'FINAL',
+            status: 'RENDERING',
+            progress: 5,
+            step: 'Kareler hazırlanıyor',
+          },
+        }
+      }
+      if (method === 'POST' && path.startsWith('/api/v1/jobs/') && path.endsWith('/cancel')) {
+        cancelledJobId = path.split('/')[4] ?? null
+        return { status: 200, body: { job_id: cancelledJobId, status: 'CANCELLED' } }
+      }
+      return { status: 200, body: {} }
+    })
 
     mockIpc = {
       runDiscovery: vi.fn().mockResolvedValue({ status: 200, body: [] }),
       generateScript: vi.fn().mockResolvedValue({ status: 200, body: {} }),
+      saveScript: vi.fn().mockResolvedValue({ status: 200, body: {} }),
       generateAudio: vi.fn().mockResolvedValue({ status: 200, body: {} }),
       prepareAssets: vi.fn().mockResolvedValue({ status: 200, body: {} }),
       generatePreview: vi.fn().mockResolvedValue({ status: 200, body: {} }),
-      triggerRender: vi.fn().mockResolvedValue({
-        status: 200,
-        body: { job_id: 'job_resilience_99', profile: 'DRAFT', status: 'RENDERING', progress: 5 },
-      }),
-      getJobStatus: vi.fn().mockImplementation(() => {
-        return Promise.resolve({ status: 200, body: {} })
-      }),
-      cancelJob: vi.fn().mockImplementation((jobId: string) => {
-        cancelCalledWith = jobId
-        return Promise.resolve({
-          status: 200,
-          body: { job_id: jobId, status: 'CANCELLED' },
-        })
-      }),
-      saveScript: vi.fn().mockResolvedValue({
-        status: 200,
-        body: { status: 'SAVED', is_idempotent: true },
-      }),
+      triggerRender: vi.fn().mockResolvedValue({ status: 200, body: {} }),
+      getJobStatus: vi.fn().mockResolvedValue({ status: 200, body: {} }),
+      cancelJob: vi.fn().mockResolvedValue({ status: 200, body: {} }),
       getActiveSession: vi.fn().mockResolvedValue({ status: 200, body: { session: null } }),
       saveActiveSession: vi.fn().mockResolvedValue({ status: 200, body: { status: 'SAVED' } }),
-      proxyRequest: vi.fn(),
+      listChannels: vi.fn().mockResolvedValue({
+        status: 200,
+        body: [
+          {
+            id: 'ch_1',
+            name: 'Test Kanalı',
+            channel_url: 'https://youtube.com/@test',
+            description: 'Açıklama',
+            created_at: 1,
+            metrics: { total_scripts: 0, total_research: 0, avg_viral_score: 0 },
+          },
+        ],
+      }),
+      proxyRequest: proxyRequestMock,
     }
 
     setIpcClient(mockIpc)
@@ -55,35 +115,26 @@ describe('K-703: Tauri Event System, Hard-Cancel ve Yeniden Bağlanma (Resilienc
 
   afterEach(() => {
     resetEventBridge()
+    resetIpcClient()
+    clearMockListeners()
   })
 
-  it('1. Tauri Event System: Asenkron ilerleme SSE/Event mekanizması ile UI\'a aktarılmalı (Sıfır Polling)', async () => {
-    // Render adımına başlangıçta geç
-    useFlowStore.setState({
-      activeView: 'pipeline',
-      currentStep: 'RENDER',
-      render: {
-        jobId: 'job_resilience_99',
-        profile: 'DRAFT',
-        status: 'RENDERING',
-        progress: 10,
-        outputPath: null,
-        error: null,
-      },
-    })
+  const openStudioFromApp = async () => {
+    useFlowStore.setState({ activeChannelId: 'ch_1', activeView: 'channels' })
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('Şablonlar')).toBeInTheDocument())
+    fireEvent.click(screen.getByText('Şablonlar'))
+    await waitFor(() => expect(screen.getByText('Test Şablonu')).toBeInTheDocument())
+    fireEvent.click(screen.getByText('Test Şablonu'))
+    await waitFor(() => expect(screen.getByTestId('shorts-production-studio')).toBeInTheDocument())
+  }
 
-    render(
-      <ThemeProvider>
-        <App />
-      </ThemeProvider>
-    )
+  it('1. Tauri Event System: Asenkron ilerleme SSE/Event mekanizması ile Tek Stüdyo UI\'a aktarılmalı (Sıfır Polling)', async () => {
+    await openStudioFromApp()
 
-    // Başlangıçta %10 görünür olmalı
-    await waitFor(() => {
-      expect(screen.getByText('%10')).toBeInTheDocument()
-    })
+    fireEvent.click(screen.getByText('Dışa Aktar'))
+    await waitFor(() => expect(screen.getByTestId('studio-render-progress')).toBeInTheDocument())
 
-    // FastAPI -> Rust -> Tauri Window::emit -> hustler:event (%55 İlerleme Simülasyonu)
     act(() => {
       emitMockEvent({
         type: 'job_progress',
@@ -94,10 +145,9 @@ describe('K-703: Tauri Event System, Hard-Cancel ve Yeniden Bağlanma (Resilienc
     })
 
     await waitFor(() => {
-      expect(screen.getByText('%55')).toBeInTheDocument()
+      expect(screen.getByTestId('studio-render-progress')).toHaveTextContent('%55')
     })
 
-    // Event ile tamamlanma (%100 ve çıktı yolu)
     act(() => {
       emitMockEvent({
         type: 'job_completed',
@@ -107,110 +157,63 @@ describe('K-703: Tauri Event System, Hard-Cancel ve Yeniden Bağlanma (Resilienc
     })
 
     await waitFor(() => {
-      expect(screen.getByTestId('render-status-badge')).toHaveTextContent('COMPLETED')
-      expect(screen.getByText('renders/final_output.mp4')).toBeInTheDocument()
-      expect(screen.getByText('%100')).toBeInTheDocument()
+      expect(screen.getByTestId('result-player')).toBeInTheDocument()
+      expect(screen.getByText('Sonucu Oynat')).toBeInTheDocument()
     })
 
-    // Polling çağrısı yapılmamış olmalı
     expect(mockIpc.getJobStatus).not.toHaveBeenCalled()
   })
 
-  it('2. Hard-Cancel: UI üzerinden İptal butonuna basıldığında tüm hiyerarşiye iptal sinyali gönderilmeli', async () => {
-    useFlowStore.setState({
-      activeView: 'pipeline',
-      currentStep: 'RENDER',
-      render: {
-        jobId: 'job_cancel_test_123',
-        profile: 'FINAL',
-        status: 'RENDERING',
-        progress: 35,
-        outputPath: null,
-        error: null,
-      },
-    })
+  it('2. Hard-Cancel: Tek Stüdyo İptal butonuna basıldığında iptal sinyali gönderilmeli', async () => {
+    await openStudioFromApp()
 
-    render(
-      <ThemeProvider>
-        <App />
-      </ThemeProvider>
-    )
-
-    const cancelBtn = await waitFor(() => screen.getByTestId('render-cancel-btn'))
-    expect(cancelBtn).toBeInTheDocument()
-
+    fireEvent.click(screen.getByText('Dışa Aktar'))
+    const cancelBtn = await waitFor(() => screen.getByTestId('studio-cancel-render'))
     fireEvent.click(cancelBtn)
 
     await waitFor(() => {
-      expect(mockIpc.cancelJob).toHaveBeenCalledWith('job_cancel_test_123')
-      expect(cancelCalledWith).toBe('job_cancel_test_123')
+      expect(proxyRequestMock).toHaveBeenCalledWith('POST', '/api/v1/jobs/job_resilience_99/cancel')
+      expect(cancelledJobId).toBe('job_resilience_99')
+    })
+
+    act(() => {
+      emitMockEvent({ type: 'job_cancelled', job_id: 'job_resilience_99' })
     })
 
     await waitFor(() => {
-      expect(screen.getByTestId('render-status-badge')).toHaveTextContent('CANCELLED')
-      expect(screen.getByTestId('render-cancelled-notice')).toBeInTheDocument()
+      expect(screen.queryByTestId('studio-render-progress')).toBeNull()
     })
   })
 
   it('3. Resilience (Yeniden Bağlanma): Bağlantı koptuğunda Exponential Backoff uyarısı gösterilmeli ve UI kilitlenmemeli', async () => {
-    useFlowStore.setState({
-      activeView: 'pipeline',
-      currentStep: 'RENDER',
-      render: {
-        jobId: 'job_resilience_99',
-        profile: 'DRAFT',
-        status: 'RENDERING',
-        progress: 40,
-        outputPath: null,
-        error: null,
-      },
+    render(<App />)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('connection-status-indicator')).toBeInTheDocument()
     })
 
-    render(
-      <ThemeProvider>
-        <App />
-      </ThemeProvider>
-    )
-
-    // Event dinleyicilerinin bağlanmasını bekle
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
-    })
-
-    // Rust katmanından gelen "reconnecting" (backoff deneme 3) olayı
     act(() => {
-      emitMockConnectionState({
-        state: 'reconnecting',
-        attempt: 3,
-      })
+      emitMockConnectionState({ state: 'reconnecting', attempt: 3 })
     })
 
     await waitFor(() => {
-      expect(screen.getByTestId('connection-reconnecting-banner')).toBeInTheDocument()
-      expect(screen.getByText(/Yeniden Bağlanılıyor\.\.\./)).toBeInTheDocument()
-      expect(screen.getByText(/\(Deneme 3\)/)).toBeInTheDocument()
       expect(screen.getByTestId('connection-status-indicator')).toHaveTextContent('Yeniden Bağlanılıyor (3)')
+      expect(screen.getByTestId('status-pill-sidecar')).toHaveTextContent('Yeniden Bağlanılıyor (3)')
     })
 
-    // Bağlantı geri geldiğinde (connected)
     act(() => {
-      emitMockConnectionState({
-        state: 'connected',
-      })
+      emitMockConnectionState({ state: 'connected' })
     })
 
     await waitFor(() => {
-      expect(screen.queryByTestId('connection-reconnecting-banner')).not.toBeInTheDocument()
       expect(screen.getByTestId('connection-status-indicator')).toHaveTextContent('Event Stream Bağlı')
+      expect(screen.getByTestId('status-pill-sidecar')).toHaveTextContent('Sidecar Çevrimiçi')
     })
   })
 
   it('4. LLM Loop Uyarısı: Döngü uyarısı geldiğinde Toast bildirimi gösterilmeli', async () => {
-    render(
-      <ThemeProvider>
-        <App />
-      </ThemeProvider>
-    )
+    render(<App />)
+    await waitFor(() => expect(screen.getByTestId('app-root')).toBeInTheDocument())
 
     act(() => {
       emitMockEvent({
@@ -240,13 +243,9 @@ describe('K-703: Tauri Event System, Hard-Cancel ve Yeniden Bağlanma (Resilienc
       },
     })
 
-    render(
-      <ThemeProvider>
-        <App />
-      </ThemeProvider>
-    )
+    render(<App />)
+    await waitFor(() => expect(screen.getByTestId('app-root')).toBeInTheDocument())
 
-    // FastAPI'den gelen kritik render hatası
     act(() => {
       emitMockEvent({
         type: 'job_failed',
@@ -269,9 +268,7 @@ describe('K-703: Tauri Event System, Hard-Cancel ve Yeniden Bağlanma (Resilienc
       )
     })
 
-    // Modalı kapat
-    const dismissBtn = screen.getByTestId('error-modal-dismiss-btn')
-    fireEvent.click(dismissBtn)
+    fireEvent.click(screen.getByTestId('error-modal-dismiss-btn'))
 
     await waitFor(() => {
       expect(screen.queryByTestId('error-modal')).not.toBeInTheDocument()

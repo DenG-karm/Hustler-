@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import re
 import time
 import urllib.request
 from collections import Counter
 import structlog
-import yt_dlp  # type: ignore[import-untyped]
+import yt_dlp
 from services.core.hustler.discovery.service import _search_youtube_ytdlp_sync
 from services.core.hustler.services.channel_analytics import compute_channel_analytics
 
@@ -91,11 +92,28 @@ def _parse_time_text_to_days(text: str | None) -> int:
         return num * 30
     if any(w in t for w in ["hafta", "hf", "week"]):
         return num * 7
-    if any(w in t for w in ["gün", "day"]):
+    if any(w in t for w in ["gün", "gn", "day"]):
         return num
-    if any(w in t for w in ["saat", "hour"]):
+    if any(w in t for w in ["saat", "sa", "hour", "dk", "dakika", "min", "sn", "saniye", "sec"]):
         return 1
     return 1
+
+
+def _resolve_entry_days_ago(entry: dict[str, object], t_text: str | None, now_ts: float) -> int | None:
+    if t_text:
+        return _parse_time_text_to_days(t_text)
+    raw_ts = entry.get("timestamp") or entry.get("release_timestamp")
+    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+        return max(1, int((now_ts - float(raw_ts)) // 86400))
+    upload_date = str(entry.get("upload_date") or "").strip()
+    if len(upload_date) == 8 and upload_date.isdigit():
+        try:
+            dt = datetime.strptime(upload_date, "%Y%m%d").replace(tzinfo=timezone.utc)
+            now_date = datetime.fromtimestamp(now_ts, tz=timezone.utc).date()
+            return max(1, (now_date - dt.date()).days)
+        except ValueError:
+            return None
+    return None
 
 
 def _parse_int_from_text(text: str | None) -> int | None:
@@ -230,10 +248,30 @@ def _format_days_ago_text(days_ago: int | None) -> tuple[str | None, str]:
     return f"{max(1, days_ago // 365)} yıl önce", "all_time"
 
 
+def _extract_handle_slug(url: str) -> str:
+    clean = url.split("?")[0].rstrip("/")
+    if "@" in clean:
+        handle = clean.split("@", 1)[1].split("/", 1)[0].strip()
+        if handle:
+            return f"@{handle}"
+    parts = [p for p in clean.split("/") if p]
+    if parts and parts[-1] not in ("youtube.com", "www.youtube.com", "m.youtube.com", "videos", "shorts"):
+        return parts[-1]
+    return ""
+
+
+def _clean_channel_name(raw_info: dict[str, object], base_url: str) -> str:
+    raw = str(raw_info.get("channel") or raw_info.get("uploader") or raw_info.get("title") or "").strip()
+    if raw.endswith(" - YouTube"):
+        raw = raw[:-10].strip()
+    return raw or _extract_handle_slug(base_url)
+
+
 def _extract_tab_entries(
     tab_url: str,
     item_type: str,
     time_map: dict[str, str],
+    fallback_channel_name: str = "",
 ) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     opts = {
@@ -244,6 +282,7 @@ def _extract_tab_entries(
         "no_warnings": True,
         "socket_timeout": 8,
     }
+    now_ts = time.time()
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(tab_url, download=False) or {}
@@ -252,9 +291,13 @@ def _extract_tab_entries(
                     continue
                 v_id = entry.get("id")
                 t_text = time_map.get(str(v_id)) if v_id else None
-                days_ago = _parse_time_text_to_days(t_text) if t_text else None
+                days_ago = _resolve_entry_days_ago(entry, t_text, now_ts)
                 default_text, time_period = _format_days_ago_text(days_ago)
                 url_prefix = "shorts/" if item_type == "short" else "watch?v="
+                entry_channel = (
+                    str(entry.get("channel") or entry.get("uploader") or entry.get("uploader_id") or fallback_channel_name or "").strip()
+                    or None
+                )
                 items.append({
                     "id": v_id,
                     "type": item_type,
@@ -262,6 +305,7 @@ def _extract_tab_entries(
                     "url": f"https://www.youtube.com/{url_prefix}{v_id}" if v_id else None,
                     "view_count": entry.get("view_count"),
                     "duration": entry.get("duration"),
+                    "channel_name": entry_channel,
                     "published_text": t_text or default_text,
                     "days_ago": days_ago,
                     "time_period": time_period,
@@ -295,7 +339,7 @@ def _extract_channel_sync(channel_url: str) -> dict[str, object]:
     try:
         with yt_dlp.YoutubeDL(main_opts) as ydl:
             info = ydl.extract_info(base_url, download=False) or {}
-            channel_name = info.get("channel") or info.get("uploader") or info.get("title") or ""
+            channel_name = _clean_channel_name(info, base_url)
             description = info.get("description") or ""
             channel_id = info.get("channel_id") or ""
             subscribers = info.get("channel_follower_count")
@@ -307,10 +351,12 @@ def _extract_channel_sync(channel_url: str) -> dict[str, object]:
     except Exception as err:
         logger.warning("yt_dlp_main_channel_extract_failed", url=channel_url, error=str(err))
 
+    effective_channel_name = channel_name or _extract_handle_slug(base_url)
+    channel_name = effective_channel_name
     video_time_map, totals = _get_channel_tab_time_map_and_totals(f"{base_url}/videos")
     shorts_time_map = _get_channel_tab_time_map(f"{base_url}/shorts")
-    videos = _extract_tab_entries(f"{base_url}/videos", "video", video_time_map)
-    shorts = _extract_tab_entries(f"{base_url}/shorts", "short", shorts_time_map)
+    videos = _extract_tab_entries(f"{base_url}/videos", "video", video_time_map, effective_channel_name)
+    shorts = _extract_tab_entries(f"{base_url}/shorts", "short", shorts_time_map, effective_channel_name)
 
     all_views = [
         int(vc)

@@ -10,7 +10,7 @@ export interface ChannelTrendChartProps {
   colorTheme?: 'blue' | 'cyan' | 'rose' | 'emerald' | 'indigo'
 }
 
-const BOX = 'p-5 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xs space-y-3'
+const BOX = 'p-5 rounded-2xl border border-[#E2E8F0] bg-white shadow-xs space-y-3 h-full flex flex-col justify-between'
 
 export const ChannelTrendChart: FC<ChannelTrendChartProps> = ({
   analytics,
@@ -34,14 +34,16 @@ export const ChannelTrendChart: FC<ChannelTrendChartProps> = ({
   const points = lineData?.points || []
   const [primary, secondary, gradientStop, circleFill] =
     colorTheme === 'cyan'
-      ? ['#0891B2', '#67E8F9', '#06B6D4', 'fill-cyan-600']
-      : ['#2563EB', '#93C5FD', '#3B82F6', 'fill-blue-600']
+      ? ['#0F2544', '#64748B', '#0F2544', 'fill-[#0F2544]']
+      : ['#0A192F', '#475569', '#0A192F', 'fill-[#0A192F]']
 
   if (!lineData || !points.length) {
     return (
-      <div className={`${BOX} flex flex-col items-center justify-center min-h-[200px] text-center`}>
-        <p className="text-xs text-zinc-500 font-medium">{title}</p>
-        <p className="text-[11px] text-zinc-400">Henüz yeterli izlenme verisi bulunmuyor.</p>
+      <div className={`${BOX} items-center justify-center min-h-[240px] text-center`}>
+        <div className="space-y-1">
+          <p className="text-xs text-zinc-500 font-semibold">{title}</p>
+          <p className="text-[11px] text-zinc-400">Henüz yeterli izlenme verisi bulunmuyor.</p>
+        </div>
       </div>
     )
   }
@@ -56,12 +58,12 @@ export const ChannelTrendChart: FC<ChannelTrendChartProps> = ({
 
   return (
     <div className={BOX}>
-      <div className="flex items-center justify-between border-b border-zinc-100 dark:border-zinc-800 pb-2.5">
+      <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2.5">
         <div>
-          <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{title}</h3>
+          <h3 className="text-sm font-semibold text-[#07090E]">{title}</h3>
           <p className="text-[11px] text-zinc-500">{subtitle}</p>
         </div>
-        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700">
+        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-[#EEF2F6] text-[#0A192F] border-[#CBD5E1]">
           {lineData.trend_direction === 'up' ? '↗ Yükselen Trend' : lineData.trend_direction === 'down' ? '↘ Düşüş Eğilimi' : 'Dengeli Trend'}
         </span>
       </div>
@@ -80,7 +82,7 @@ export const ChannelTrendChart: FC<ChannelTrendChartProps> = ({
             const lbl = v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(0)}K` : `${v}`
             return (
               <g key={ratio}>
-                <line x1={36} y1={y} x2={500} y2={y} stroke="currentColor" className="text-zinc-200 dark:text-zinc-800" strokeDasharray="3 3" />
+                <line x1={36} y1={y} x2={500} y2={y} stroke="currentColor" className="text-[#E2E8F0]" strokeDasharray="3 3" />
                 <text x={30} y={y + 3} textAnchor="end" className="fill-zinc-400 text-[9px] font-mono">{lbl}</text>
               </g>
             )
@@ -94,7 +96,7 @@ export const ChannelTrendChart: FC<ChannelTrendChartProps> = ({
                 cx={getX(idx)}
                 cy={getY(p.view_count)}
                 r={activePoint?.id === p.id ? 6 : 4}
-                className={`cursor-pointer ${circleFill} stroke-white dark:stroke-zinc-900`}
+                className={`cursor-pointer ${circleFill} stroke-white`}
                 strokeWidth="2"
                 onMouseEnter={() => setActivePoint(p)}
                 onMouseLeave={() => setActivePoint(null)}
@@ -105,7 +107,7 @@ export const ChannelTrendChart: FC<ChannelTrendChartProps> = ({
         </svg>
 
         {activePoint && (
-          <div className="absolute top-2 right-4 p-2 rounded-xl bg-zinc-900 text-white shadow-lg text-xs pointer-events-none z-10 max-w-[200px]">
+          <div className="absolute top-2 right-4 p-2 rounded-xl bg-[#07090E] text-white shadow-lg text-xs pointer-events-none z-10 max-w-[200px]">
             <p className="text-[11px] truncate font-medium">{activePoint.title}</p>
             <div className="flex justify-between text-[10px] font-mono pt-1">
               <span>İzlenme:</span>
@@ -119,7 +121,7 @@ export const ChannelTrendChart: FC<ChannelTrendChartProps> = ({
         )}
       </div>
 
-      <div className="flex items-center justify-between pt-2 border-t border-zinc-100 dark:border-zinc-800 text-[11px] text-zinc-500 font-mono">
+      <div className="flex items-center justify-between pt-2 border-t border-[#E2E8F0] text-[11px] text-zinc-500 font-mono">
         <span>Gerçek İzlenme &amp; 3&apos;lü Ort.</span>
         <span>Ort: {lineData.avg_val_formatted} • {points.length} İçerik</span>
       </div>

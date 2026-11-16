@@ -207,21 +207,24 @@ app.include_router(channels_router, prefix="/api/v1")
 # ---------------------------------------------------------------------------
 # RFC 7807 / RFC 9457 Problem Details hata işleyicileri
 # ---------------------------------------------------------------------------
-async def _problem_details_handler(request: Request, exc: HTTPException) -> JSONResponse:
-    title = str(exc.detail) if isinstance(exc.detail, str) else "HTTP Hatası"
-    code = getattr(exc, "code", f"ERR_{exc.status_code}")
+async def _problem_details_handler(request: Request, exc: Exception) -> JSONResponse:
+    status_code = exc.status_code if isinstance(exc, HTTPException) else 500
+    detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+    headers_extra = (exc.headers or {}) if isinstance(exc, HTTPException) else {}
+    title = detail if isinstance(detail, str) else "HTTP Hatası"
+    code = getattr(exc, "code", f"ERR_{status_code}")
     content = {
-        "type": f"https://hustler.local/errors/{exc.status_code}",
+        "type": f"https://hustler.local/errors/{status_code}",
         "title": title,
-        "status": exc.status_code,
-        "detail": str(exc.detail),
+        "status": status_code,
+        "detail": str(detail),
         "instance": str(request.url.path),
         "code": code,
     }
     return JSONResponse(
-        status_code=exc.status_code,
+        status_code=status_code,
         content=content,
-        headers={**(exc.headers or {}), "Content-Type": "application/problem+json"},
+        headers={**headers_extra, "Content-Type": "application/problem+json"},
     )
 
 
@@ -241,7 +244,7 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
     )
 
 
-app.add_exception_handler(HTTPException, _problem_details_handler)  # type: ignore[arg-type]
+app.add_exception_handler(HTTPException, _problem_details_handler)
 app.add_exception_handler(Exception, _unhandled_exception_handler)
 
 

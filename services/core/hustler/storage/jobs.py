@@ -163,10 +163,10 @@ def _to_job(row: Sequence[object]) -> Job:
     return Job(
         job_id=str(row[0]),
         status=JobStatus(str(row[1])),
-        progress_pct=int(row[2]),  # type: ignore[call-overload]
+        progress_pct=int(str(row[2])),
         current_step=None if row[3] is None else str(row[3]),
         error_message=None if row[4] is None else str(row[4]),
         output_path=None if row[5] is None else str(row[5]),
-        created_at=float(row[6]),  # type: ignore[arg-type]
-        updated_at=float(row[7]),  # type: ignore[arg-type]
+        created_at=float(str(row[6])),
+        updated_at=float(str(row[7])),
     )

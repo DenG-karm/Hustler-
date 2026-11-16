@@ -74,7 +74,8 @@ async def test_winners_are_persisted_and_losers_discarded(db: Database) -> None:
     assert result["fetched"] == 2
     assert result["inserted"] == 1
     assert result["discarded"] == 1
-    assert result["max_score"] >= 30.0
+    max_score = result["max_score"]
+    assert isinstance(max_score, (int, float)) and max_score >= 30.0
     rows = await _rows(db)
     assert [(r[0], r[1], r[2]) for r in rows] == [("hot", "T-hot", "kedi")]
     assert rows[0][3] == pytest.approx(result["max_score"])

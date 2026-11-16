@@ -11,7 +11,7 @@ import asyncio
 import json
 import math
 import structlog
-import yt_dlp  # type: ignore[import-untyped]
+import yt_dlp
 
 from services.core.hustler.db import Database
 
@@ -45,6 +45,18 @@ def _score_from_views(views: int) -> float:
     return round(min(99.0, max(55.0, raw)), 1)
 
 
+def _resolve_yt_channel_name(entry: dict[str, object]) -> str:
+    direct = str(entry.get("channel") or entry.get("uploader") or entry.get("uploader_id") or "").strip()
+    if direct:
+        return direct
+    raw_url = str(entry.get("channel_url") or entry.get("uploader_url") or "")
+    if "@" in raw_url:
+        handle = raw_url.split("@", 1)[1].split("/", 1)[0].split("?", 1)[0].strip()
+        if handle:
+            return f"@{handle}"
+    return "YouTube"
+
+
 def _search_youtube_ytdlp_sync(topic: str, max_results: int = 12) -> list[dict[str, object]]:
     """yt-dlp ytsearch kullanarak konuyla ilgili gerçek YouTube videolarını ve üstverilerini çeker."""
     clean_topic = topic.strip()
@@ -74,7 +86,7 @@ def _search_youtube_ytdlp_sync(topic: str, max_results: int = 12) -> list[dict[s
                 dur_raw = entry.get("duration")
                 dur_sec = int(dur_raw) if isinstance(dur_raw, (int, float)) else 0
                 dur_text, v_format = _format_duration_sec(dur_sec)
-                channel_name = str(entry.get("channel") or entry.get("uploader") or "YouTube")
+                channel_name = _resolve_yt_channel_name(entry)
                 url_prefix = "shorts/" if v_format == "short" else "watch?v="
                 score = _score_from_views(views)
                 items.append({

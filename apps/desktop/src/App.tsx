@@ -1,5 +1,4 @@
 import { useState, useEffect } from 'react'
-import { FlowContainer } from './components/flow/FlowContainer'
 import { ErrorModal } from './components/ui/ErrorModal'
 import { ToastContainer } from './components/ui/ToastContainer'
 import { StatusBar } from './components/ui/StatusBar/StatusBar'
@@ -67,6 +66,10 @@ export function App() {
     setActiveView('channels')
     selectChannel(null)
   }
+
+  useEffect(() => {
+    if (activeTab === 'pipeline') setActiveView('channels')
+  }, [activeTab, setActiveView])
 
   useEffect(() => {
     void getIpcClient()
@@ -196,9 +199,7 @@ export function App() {
 
         <div className="flex-1 flex overflow-hidden relative">
           <div className="flex-1 overflow-hidden flex flex-col">
-            {activeTab === 'pipeline' ? (
-              <div className="flex-1 overflow-hidden"><FlowContainer /></div>
-            ) : activeTab === 'channels' ? (
+            {activeTab !== 'settings' ? (
               <div className="flex-1 overflow-hidden"><ChannelsScreen /></div>
             ) : (
               <div className="flex-1 overflow-y-auto p-6">

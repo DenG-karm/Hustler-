@@ -6,8 +6,8 @@ K-007: Gözlemlenebilirlik (structlog)
 
 import logging
 import sys
+from collections.abc import MutableMapping
 from contextvars import ContextVar
-from typing import Any
 
 import structlog
 
@@ -18,13 +18,17 @@ def setup_logging(is_dev: bool = True) -> None:
     # Standart logging'i structlog'a yönlendir
     logging.basicConfig(format="%(message)s", stream=sys.stdout, level=logging.INFO)
 
-    def add_run_id(logger: logging.Logger, method_name: str, event_dict: dict[str, Any]) -> dict[str, Any]:
+    def add_run_id(
+        logger: logging.Logger,
+        method_name: str,
+        event_dict: MutableMapping[str, object],
+    ) -> MutableMapping[str, object]:
         run_id = run_id_ctx.get()
         if run_id:
             event_dict["run_id"] = run_id
         return event_dict
 
-    processors: list[Any] = [
+    processors: list[structlog.types.Processor] = [
         structlog.stdlib.add_log_level,
         structlog.stdlib.add_logger_name,
         structlog.processors.TimeStamper(fmt="iso"),

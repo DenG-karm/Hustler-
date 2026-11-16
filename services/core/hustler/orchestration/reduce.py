@@ -1,7 +1,7 @@
 import hashlib
 import json
 import structlog
-from typing import Dict, Any
+from typing import Dict
 
 from services.core.hustler.db import Database
 from services.core.hustler.infrastructure.llm_port import LLMPort
@@ -38,7 +38,7 @@ class ReduceOrchestrator:
         payload = f"{transcript}::{prompt_version}".encode('utf-8')
         return hashlib.sha256(payload).hexdigest()
 
-    async def analyze(self, transcript: str, prompt_version: str = "v1.0") -> Dict[str, Any]:
+    async def analyze(self, transcript: str, prompt_version: str = "v1.0") -> Dict[str, object]:
         """
         Gelen transkriptin analizini yapar.
         Cache Hit olursa LLM çağrısı yapılmaz (0 token).

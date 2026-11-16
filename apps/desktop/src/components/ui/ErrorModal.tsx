@@ -34,7 +34,7 @@ export const ErrorModal: React.FC = () => {
               <div className="flex items-center justify-between gap-2">
                 <h3
                   id="error-modal-title"
-                  className="text-[14px] font-semibold text-zinc-900 dark:text-zinc-100 tracking-tight"
+                  className="text-[14px] font-semibold text-[#07090E] tracking-tight"
                   data-testid="error-modal-title"
                 >
                   {activeModalError.title}
@@ -43,7 +43,7 @@ export const ErrorModal: React.FC = () => {
                   {activeModalError.code}
                 </span>
               </div>
-              <p className="text-[12px] text-zinc-500 dark:text-zinc-400 leading-relaxed" data-testid="error-modal-message">
+              <p className="text-[12px] text-[#334155] leading-relaxed" data-testid="error-modal-message">
                 {activeModalError.message}
               </p>
             </div>

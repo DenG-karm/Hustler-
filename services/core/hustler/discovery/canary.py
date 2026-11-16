@@ -15,7 +15,10 @@ import subprocess
 import sys
 import time
 
-from pydantic import BaseModel, Field
+from pydantic import Field
+from pydantic.dataclasses import dataclass
+
+from services.core.hustler.contracts.base import StrictContractMixin
 
 DEFAULT_CANARY_URL: str = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 _WIN32_NO_WINDOW: int = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -32,7 +35,8 @@ class ChecksumMismatchError(Exception):
     """İndirilen binary SHA-256 sağlama toplamı eşleşmediğinde fırlatılır."""
 
 
-class CanaryReport(BaseModel):  # type: ignore[explicit-any]
+@dataclass
+class CanaryReport(StrictContractMixin):
     status: CanaryStatus
     ytdlp_version: str | None = None
     latency_ms: float = 0.0

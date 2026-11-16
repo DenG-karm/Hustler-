@@ -1,13 +1,16 @@
 import json
 import structlog
 from typing import List, Literal
-from pydantic import BaseModel, Field
+from pydantic import Field
+from pydantic.dataclasses import dataclass
 
+from services.core.hustler.contracts.base import StrictContractMixin
 from services.core.hustler.infrastructure.llm_port import LLMPort
 
 logger = structlog.get_logger()
 
-class ClaimReport(BaseModel):
+@dataclass
+class ClaimReport(StrictContractMixin):
     """
     K-405: İddia Raporu (Claim Report) Sözleşmesi
     LLM'in yapısal çıktı (Structured Output) olarak dönmek zorunda olduğu veri formatı.

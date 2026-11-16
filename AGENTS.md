@@ -50,4 +50,4 @@ Take the first option that fully works:
 - Backend change: `uv run ruff check services/ --select C901 --config "lint.mccabe.max-complexity = 10" && uv run mypy --strict services/core/hustler/`
 - Frontend change: `pnpm --filter desktop exec tsc -b`
 - Security check: `uv run python tools/security/static_audit.py`
-- Budget limit: Raw JS bundle <= 550.0 KB, Gzip <= 150.0 KB (`uv run python tools/bench/run_bench.py`).
+- Budget limit: Raw JS bundle <= 500.0 KB, Gzip <= 150.0 KB (`uv run python tools/bench/run_bench.py`).

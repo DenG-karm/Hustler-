@@ -1,7 +1,7 @@
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Optional
 import os
 from fastapi import APIRouter, Depends, Request, HTTPException
-from pydantic import BaseModel
 import structlog
 from services.core.hustler.adapters.youtube import YouTubeClient
 from services.core.hustler.api.auth import verify_token
@@ -9,6 +9,7 @@ from services.core.hustler.db import Database
 from services.core.hustler.discovery.canary import CanaryStatus, run_ytdlp_canary_async
 from services.core.hustler.discovery.service import fallback_discovery, run_ytdlp_topic_discovery
 from services.core.hustler.services.discovery import DiscoveryOrchestrator
+from services.core.hustler.storage.cache import YouTubeCache
 from services.core.hustler.storage.channels import ChannelRepository
 
 logger = structlog.get_logger()
@@ -16,7 +17,8 @@ logger = structlog.get_logger()
 router = APIRouter(dependencies=[Depends(verify_token)])
 
 
-class DiscoveryRunRequest(BaseModel):
+@dataclass
+class DiscoveryRunRequest:
     topic: str
     max_results: int = 50
     score_threshold: float = 30.0
@@ -25,8 +27,8 @@ class DiscoveryRunRequest(BaseModel):
 
 
 async def _enrich_with_db_results(
-    db: Database, results: dict[str, Any], payload: DiscoveryRunRequest
-) -> dict[str, Any]:
+    db: Database, results: dict[str, object], payload: DiscoveryRunRequest
+) -> dict[str, object]:
     """Orkestratör yanıtına discovery_videos tablosundaki kazananları ekler."""
     enriched = dict(results)
     if "results" not in enriched:
@@ -70,8 +72,8 @@ async def _canary_requires_fallback() -> bool:
 
 
 async def _run_discovery_core(
-    payload: DiscoveryRunRequest, db: Database, cache: Any, api_key: str
-) -> Any:
+    payload: DiscoveryRunRequest, db: Database, cache: YouTubeCache, api_key: str
+) -> object:
     """K-205 & K-806 keşif çekirdeği: kanarya → YouTube orkestratörü → kurtarma hattı."""
     if await _canary_requires_fallback():
         return await fallback_discovery(db=db, topic=payload.topic)
@@ -100,7 +102,7 @@ async def _run_discovery_core(
         return await fallback_discovery(db=db, topic=payload.topic)
 
 
-async def _link_results_to_channel(db: Database, channel_id: str, topic: str, response: Any) -> Any:
+async def _link_results_to_channel(db: Database, channel_id: str, topic: str, response: object) -> object:
     """Keşif sonuçlarını channel_id ile discovery_videos tablosuna bağlar ve yanıta ekler."""
     if not isinstance(response, dict):
         return response
@@ -118,7 +120,7 @@ async def _link_results_to_channel(db: Database, channel_id: str, topic: str, re
 
 
 @router.post("/discovery/run")
-async def run_discovery(payload: DiscoveryRunRequest, request: Request) -> Any:
+async def run_discovery(payload: DiscoveryRunRequest, request: Request) -> object:
     """
     K-205 & K-806: Kırılmaz Keşif (Resilient Discovery) Uç Noktası
     Önce asenkron yt-dlp kanaryasını test eder; çıkarıcı bozuksa veya YouTube API hata

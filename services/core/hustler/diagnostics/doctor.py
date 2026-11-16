@@ -16,23 +16,26 @@ import shutil
 import sqlite3
 import subprocess
 from typing import Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import Field
+from pydantic.dataclasses import dataclass
 
+from services.core.hustler.contracts.base import StrictContractMixin
 from services.core.hustler.db.engine import Database
 
 
-class DoctorReport(BaseModel):  # type: ignore[explicit-any]
+@dataclass
+class DoctorReport(StrictContractMixin):
     """Sistem sağlık ve bileşen durum raporu."""
 
     python_version: str
     sqlite_version: str
     ffmpeg_available: bool
-    ffmpeg_version: Optional[str] = None
     ytdlp_available: bool
-    ytdlp_version: Optional[str] = None
     disk_free_mb: float
     db_quick_check: str
     status: Literal["HEALTHY", "DEGRADED", "CRITICAL"]
+    ffmpeg_version: Optional[str] = None
+    ytdlp_version: Optional[str] = None
     details: dict[str, object] = Field(default_factory=dict)
 
     @property

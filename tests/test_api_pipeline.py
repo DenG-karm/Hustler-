@@ -159,3 +159,20 @@ async def test_pipeline_pydantic_validation_and_real_engine_outputs() -> None:
         assert audio_data["word_count"] == 6
 
 
+@pytest.mark.asyncio
+async def test_pipeline_rejects_with_503_when_ffmpeg_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    transport = ASGITransport(app=app)
+    headers = {"Authorization": f"Bearer {SESSION_TOKEN}"}
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        prev_resp = await client.post("/api/v1/pipeline/preview", headers=headers, json={"script_id": "scr_noff"})
+        assert prev_resp.status_code == 503
+
+        rnd_resp = await client.post(
+            "/api/v1/pipeline/render", headers=headers, json={"script_id": "scr_noff", "profile": "DRAFT"}
+        )
+        assert rnd_resp.status_code == 503
+
+

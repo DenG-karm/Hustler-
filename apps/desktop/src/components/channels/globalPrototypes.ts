@@ -7,6 +7,7 @@ export interface GlobalViralPrototype {
   globalTitle: string
   globalUrl: string
   globalViewsFormatted: string
+  sourceChannelName: string
   retentionBadge: string
   durationText: string
   hookAnalysis: string
@@ -45,6 +46,7 @@ const makeItem = (
   globalTitle: title,
   globalUrl: ytUrl(id, title, isShort, rawUrl),
   globalViewsFormatted: views > 0 ? `${formatCount(views)} İzlenme` : '-',
+  sourceChannelName: src,
   retentionBadge: src,
   durationText: dur,
   hookAnalysis: `${src}: ${formatCount(views)}`,
@@ -65,7 +67,7 @@ export function deriveGlobalViralPrototypes(
     return customIdeas.map((i) => {
       const isShort = i.format ? i.format === 'short' : (i.duration ?? 45) <= 65
       const v = i.viewCount ?? 0
-      const src = i.channelName || 'YouTube'
+      const src = i.channelName || 'YouTube Niş'
       return makeItem(
         i.id,
         i.title,
@@ -110,7 +112,7 @@ export function deriveGlobalViralPrototypes(
       v.title,
       isShort,
       cnt,
-      v.published_text || 'Kanal',
+      v.channel_name || liveStats.channel_name || channelName || 'YouTube Kanal',
       fmtDuration(v.duration, isShort),
       v.title,
       v.title,

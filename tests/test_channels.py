@@ -422,7 +422,7 @@ def test_infer_channel_niche_query_from_real_videos() -> None:
 
 @pytest.mark.asyncio
 async def test_channel_templates_crud_analyze_and_render(
-    temp_db: Database, channel_repo: ChannelRepository
+    temp_db: Database, channel_repo: ChannelRepository, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     app = FastAPI()
     app.state.session_token = TOKEN
@@ -553,6 +553,33 @@ async def test_channel_templates_crud_analyze_and_render(
         assert up_body["stored_path"].startswith(f"assets/channel_media/{chan.id}/")
         assert Path(up_body["stored_path"]).is_file()
 
+        res_empty = await client.post(
+            f"/api/v1/channels/{chan.id}/media-upload",
+            json={"filename": "empty.mp4", "content_base64": ""},
+            headers=headers,
+        )
+        assert res_empty.status_code == 422
+
+        from services.core.hustler.infrastructure.youtube_downloader import YouTubeDownloader
+
+        async def fail_dl(self: YouTubeDownloader, url: str, kind: str = "video") -> str:
+            raise RuntimeError("offline")
+
+        monkeypatch.setattr(YouTubeDownloader, "download", fail_dl)
+        res_fail_url = await client.post(
+            f"/api/v1/channels/{chan.id}/templates/from-url",
+            json={"url": "https://youtube.com/shorts/dQw4w9WgXcQ", "title": "URL Klon Hata"},
+            headers=headers,
+        )
+        assert res_fail_url.status_code == 503
+
+        dl_sample = tmp_path / "klon_sample.mp4"
+        dl_sample.write_bytes(b"real-video-bytes-for-clone-test")
+
+        async def ok_dl(self: YouTubeDownloader, url: str, kind: str = "video") -> str:
+            return str(dl_sample)
+
+        monkeypatch.setattr(YouTubeDownloader, "download", ok_dl)
         res_from_url = await client.post(
             f"/api/v1/channels/{chan.id}/templates/from-url",
             json={"url": "https://youtube.com/shorts/dQw4w9WgXcQ", "title": "URL Klon Testi"},
@@ -696,6 +723,331 @@ def test_escape_ass_path_sanitization_and_rejection() -> None:
 
     with pytest.raises(ValueError, match="Geçersiz altyazı dosya yolu"):
         escape_ass_path("cache_audio/sub\nname.ass")
+
+
+@pytest.mark.asyncio
+async def test_template_studio_settings_persist_in_sqlite_and_migrate_legacy_db(
+    temp_db: Database, channel_repo: ChannelRepository, tmp_path: Path
+) -> None:
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = temp_db
+    app.state.channel_repo = channel_repo
+    app.include_router(channels_router, prefix="/api/v1")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+
+    chan = await channel_repo.create("Stüdyo Kalıcılık", "https://youtube.com/@studio", "Test")
+    tpl = await channel_repo.create_template(
+        channel_id=chan.id,
+        title="Kalıcılık Şablonu",
+        base_video_path="assets/video/sample.mp4",
+        duration_sec=18.0,
+    )
+
+    studio_patch = {
+        "mode": "broll",
+        "audio_mix": {"template": 35, "voice": 92, "speed": 1.25},
+        "subtitle_style": {
+            "font": "serif",
+            "size": "xl",
+            "color": "#00F0FF",
+            "yPct": 50,
+            "bgMode": "outline",
+        },
+        "has_original_audio": False,
+        "auto_ducking": False,
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        res_patch = await client.patch(
+            f"/api/v1/channels/{chan.id}/templates/{tpl.id}",
+            json=studio_patch,
+            headers=headers,
+        )
+        assert res_patch.status_code == 200
+        patched_tpl = res_patch.json()["template"]
+        assert patched_tpl["mode"] == "broll"
+        assert patched_tpl["audio_mix"]["template"] == 35
+        assert patched_tpl["audio_mix"]["voice"] == 92
+        assert patched_tpl["audio_mix"]["speed"] == 1.25
+        assert patched_tpl["audio_mix"]["bgm"] == 35
+        assert patched_tpl["subtitle_style"]["font"] == "serif"
+        assert patched_tpl["subtitle_style"]["bgMode"] == "outline"
+        assert patched_tpl["has_original_audio"] is False
+        assert patched_tpl["auto_ducking"] is False
+
+        res_get = await client.get(
+            f"/api/v1/channels/{chan.id}/templates/{tpl.id}",
+            headers=headers,
+        )
+        assert res_get.status_code == 200
+        fetched = res_get.json()["template"]
+        assert fetched["mode"] == "broll"
+        assert fetched["audio_mix"]["template"] == 35
+        assert fetched["audio_mix"]["voice"] == 92
+        assert fetched["audio_mix"]["speed"] == 1.25
+        assert fetched["subtitle_style"]["font"] == "serif"
+        assert fetched["has_original_audio"] is False
+        assert fetched["auto_ducking"] is False
+
+    # Eski şema üzerinde idempotent ALTER TABLE göçünü doğrula
+    import aiosqlite
+
+    legacy_path = tmp_path / "legacy.db"
+    async with aiosqlite.connect(legacy_path) as conn:
+        await conn.execute(
+            "CREATE TABLE channels (id TEXT PRIMARY KEY, name TEXT NOT NULL, channel_url TEXT NOT NULL, description TEXT NOT NULL, created_at REAL NOT NULL);"
+        )
+        await conn.execute(
+            "INSERT INTO channels VALUES ('ch_old', 'Eski Kanal', 'https://youtube.com/@old', 'Desc', 1.0);"
+        )
+        await conn.execute(
+            "CREATE TABLE channel_templates (id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, title TEXT NOT NULL, base_video_path TEXT NOT NULL, duration_sec REAL NOT NULL DEFAULT 15.0, slots_json TEXT NOT NULL DEFAULT '[]', narration_script TEXT NOT NULL DEFAULT '', subtitle_cues_json TEXT NOT NULL DEFAULT '[]', voice_id TEXT NOT NULL DEFAULT 'v1', audio_path TEXT NOT NULL DEFAULT '', ass_path TEXT NOT NULL DEFAULT '', rendered_output_path TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+        )
+        await conn.execute(
+            "INSERT INTO channel_templates (id, channel_id, title, base_video_path, created_at, updated_at) VALUES ('tpl_old', 'ch_old', 'Eski', 'v.mp4', 1.0, 1.0);"
+        )
+        await conn.commit()
+
+    legacy_db = Database(legacy_path)
+    await legacy_db.init()
+    try:
+        migrated_repo = ChannelRepository(legacy_db)
+        await migrated_repo.init_table()
+        await migrated_repo.init_table()  # Idempotent tekrar çağrısı
+        old_ch = await migrated_repo.get_by_id("ch_old")
+        assert old_ch is not None
+        assert old_ch.ai_summary == ""
+        assert old_ch.ai_chat_json == "[]"
+        old_tpl = await migrated_repo.get_template("ch_old", "tpl_old")
+        assert old_tpl is not None
+        assert old_tpl.audio_mix["template"] == 80
+        assert old_tpl.audio_mix["voice"] == 100
+        assert old_tpl.audio_mix["speed"] == 1.0
+        assert old_tpl.audio_mix["bgm"] == 35
+        assert old_tpl.bgm_path == ""
+        assert old_tpl.template_dna == {}
+        assert old_tpl.has_original_audio is True
+        assert old_tpl.auto_ducking is True
+    finally:
+        await legacy_db.close()
+
+
+@pytest.mark.asyncio
+async def test_channel_ai_summary_and_chat_persist_in_sqlite(
+    temp_db: Database, channel_repo: ChannelRepository
+) -> None:
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = temp_db
+    app.state.channel_repo = channel_repo
+    app.include_router(channels_router, prefix="/api/v1")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+
+    chan = await channel_repo.create("AI Hafıza Kanalı", "https://youtube.com/@ai_mem", "Teknoloji")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        res_patch = await client.patch(
+            f"/api/v1/channels/{chan.id}",
+            json={"ai_summary": "Güncel teknoloji Shorts kanalı özeti"},
+            headers=headers,
+        )
+        assert res_patch.status_code == 200
+        assert res_patch.json()["ai_summary"] == "Güncel teknoloji Shorts kanalı özeti"
+
+        chat_payload = '[{"id":"thr_1","title":"Soru 1","updatedAt":1,"messages":[{"sender":"user","text":"Analiz"}]}]'
+        res_chat = await client.patch(
+            "/api/v1/channels/ai-chat",
+            json={"channel_id": chan.id, "chat_json": chat_payload},
+            headers=headers,
+        )
+        assert res_chat.status_code == 200
+        assert res_chat.json()["chat_json"] == chat_payload
+
+        res_get_chat = await client.get(
+            f"/api/v1/channels/ai-chat?channel_id={chan.id}",
+            headers=headers,
+        )
+        assert res_get_chat.status_code == 200
+        assert res_get_chat.json()["chat_json"] == chat_payload
+
+        global_payload = '[{"id":"thr_g","title":"Genel","updatedAt":2,"messages":[{"sender":"ai","text":"Hazır"}]}]'
+        res_global_save = await client.patch(
+            "/api/v1/channels/ai-chat",
+            json={"channel_id": None, "chat_json": global_payload},
+            headers=headers,
+        )
+        assert res_global_save.status_code == 200
+
+        res_global_get = await client.get("/api/v1/channels/ai-chat", headers=headers)
+        assert res_global_get.status_code == 200
+        assert res_global_get.json()["chat_json"] == global_payload
+
+        res_ch = await client.get(f"/api/v1/channels/{chan.id}", headers=headers)
+        assert res_ch.status_code == 200
+        assert res_ch.json()["ai_summary"] == "Güncel teknoloji Shorts kanalı özeti"
+        assert res_ch.json()["ai_chat_json"] == chat_payload
+
+
+def test_shorts_tab_entries_and_discovery_include_channel_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Görev 9.3: _extract_channel_sync / _extract_tab_entries ve ytsearch gerçek channel_name taşır."""
+    from services.core.hustler.discovery.service import _search_youtube_ytdlp_sync
+    from services.core.hustler.services import channel_stats as cs
+
+    class _FakeYdl:
+        def __init__(self, _opts: dict[str, object]) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeYdl":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, object]:
+            _ = download
+            if url.startswith("ytsearch"):
+                return {
+                    "entries": [
+                        {
+                            "id": "vid_search_1",
+                            "title": "Niş Arama Shorts",
+                            "view_count": 50000,
+                            "duration": 38,
+                            "channel_url": "https://www.youtube.com/@nis_kanali",
+                        }
+                    ]
+                }
+            if url.endswith("/shorts"):
+                return {
+                    "entries": [
+                        {"id": "sh_abc", "title": "Shorts Örnek", "view_count": 12000, "duration": 44}
+                    ]
+                }
+            if url.endswith("/videos"):
+                return {"entries": []}
+            return {"title": "Kod Evreni - YouTube", "channel_id": "UC123"}
+
+    monkeypatch.setattr("services.core.hustler.services.channel_stats.yt_dlp.YoutubeDL", _FakeYdl)
+    monkeypatch.setattr(cs, "_get_channel_tab_time_map_and_totals", lambda _u: ({}, {}))
+    monkeypatch.setattr(cs, "_get_channel_tab_time_map", lambda _u: {})
+    monkeypatch.setattr(cs, "infer_channel_niche_query", lambda *_: "")
+
+    result = cs._extract_channel_sync("https://www.youtube.com/@kodevreni")
+    assert result["channel_name"] == "Kod Evreni"
+    shorts_list = result["shorts"]
+    assert isinstance(shorts_list, list) and len(shorts_list) == 1
+    assert shorts_list[0]["channel_name"] == "Kod Evreni"
+
+    monkeypatch.setattr("services.core.hustler.discovery.service.yt_dlp.YoutubeDL", _FakeYdl)
+    search_items = _search_youtube_ytdlp_sync("kuantum", max_results=1)
+    assert len(search_items) == 1
+    assert search_items[0]["channel_name"] == "@nis_kanali"
+
+    import time as py_time
+    days_recent = cs._resolve_entry_days_ago({"timestamp": py_time.time() - 5 * 86400}, None, py_time.time())
+    assert days_recent == 5
+    days_upload = cs._resolve_entry_days_ago({"upload_date": "20240101"}, None, py_time.time())
+    assert days_upload is not None and days_upload > 365
+
+
+@pytest.mark.asyncio
+async def test_studio_v2_bgm_dna_media_assets_and_sfx_pack(
+    temp_db: Database, channel_repo: ChannelRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Görev 10.1 & 10.2: bgm_path, template_dna, genişletilmiş audio_mix/subtitle_style, channel_media_assets CRUD ve sfx-pack."""
+    monkeypatch.chdir(tmp_path)
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = temp_db
+    app.state.channel_repo = channel_repo
+    app.include_router(channels_router, prefix="/api/v1")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+
+    chan = await channel_repo.create("Stüdyo v2 Kanal", "https://youtube.com/@sv2", "DNA Test")
+    tpl = await channel_repo.create_template(
+        channel_id=chan.id,
+        title="DNA Şablon",
+        base_video_path="",
+        duration_sec=12.0,
+        bgm_path="assets/bgm/beat.wav",
+        template_dna={"avg_cut_sec": 2.4, "wpm": 145, "words_per_cue": 2},
+    )
+    assert tpl.bgm_path == "assets/bgm/beat.wav"
+    assert tpl.template_dna["wpm"] == 145
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        res_patch = await client.patch(
+            f"/api/v1/channels/{chan.id}/templates/{tpl.id}",
+            json={
+                "bgm_path": "assets/bgm/synth.mp3",
+                "template_dna": {"avg_cut_sec": 1.8, "wpm": 160, "has_burned_captions": True},
+                "audio_mix": {
+                    "template": 40,
+                    "voice": 95,
+                    "speed": 1.1,
+                    "bgm": 28,
+                    "sfx": 75,
+                    "duck_level": 0.25,
+                    "suppress_vocals": True,
+                    "bgm_offset_sec": 2.5,
+                    "bgm_fade_in": 0.5,
+                    "bgm_fade_out": 1.0,
+                },
+                "subtitle_style": {
+                    "font": "impact",
+                    "size": "lg",
+                    "color": "#FFFFFF",
+                    "yPct": 78,
+                    "bgMode": "box",
+                    "words_per_cue": 3,
+                    "active_color": "#00F0FF",
+                    "uppercase": True,
+                    "outline_px": 4,
+                    "bg_alpha": 70,
+                    "mask_source_caption": True,
+                },
+            },
+            headers=headers,
+        )
+        assert res_patch.status_code == 200
+        body = res_patch.json()["template"]
+        assert body["bgm_path"] == "assets/bgm/synth.mp3"
+        assert body["template_dna"]["has_burned_captions"] is True
+        assert body["audio_mix"]["bgm"] == 28
+        assert body["audio_mix"]["suppress_vocals"] is True
+        assert body["subtitle_style"]["words_per_cue"] == 3
+        assert body["subtitle_style"]["mask_source_caption"] is True
+
+        res_sfx = await client.get("/api/v1/channels/sfx-pack", headers=headers)
+        assert res_sfx.status_code == 200
+        sfx_ids = [item["id"] for item in res_sfx.json()["sfx"]]
+        assert sfx_ids == ["whoosh", "pop", "impact", "glitch", "riser"]
+        for item in res_sfx.json()["sfx"]:
+            assert Path(item["path"]).is_file()
+
+    asset = await channel_repo.add_media_asset(
+        channel_id=chan.id,
+        asset_kind="bgm_music",
+        label="Karanlık Synth",
+        file_path="assets/bgm/synth.mp3",
+        tags=["synth", "dark"],
+        duration_sec=32.5,
+        has_audio=True,
+    )
+    listed = await channel_repo.list_media_assets(chan.id, asset_kind="bgm_music")
+    assert len(listed) == 1 and listed[0].id == asset.id and listed[0].tags == ["synth", "dark"]
+    assert await channel_repo.delete_media_asset(chan.id, asset.id) is True
+    assert await channel_repo.list_media_assets(chan.id) == []
+
+
+
 
 
 

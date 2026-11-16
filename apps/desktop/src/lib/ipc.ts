@@ -217,6 +217,51 @@ export const tauriIpcClient: FlowIpcClient & ChannelIpcClient = {
   },
 }
 
+/**
+ * Yerel Windows dosya seçici penceresini açar ve seçilen medya dosyasının mutlak yolunu döndürür.
+ */
+export async function pickMediaFile(extensions: string[]): Promise<string | null> {
+  return secureInvoke<string | null>('pick_media_file', { extensions })
+}
+
+/**
+ * Render veya dışa aktarım çıktısını kullanıcının seçtiği hedef konuma kopyalar.
+ */
+export async function saveOutputFile(sourcePath: string, suggestedName: string): Promise<string | null> {
+  return secureInvoke<string | null>('save_output_file', { sourcePath, suggestedName })
+}
+
+/**
+ * Kısa @handle veya şemasız YouTube kanal bağlantısını güvenli https:// URL'sine normalize eder.
+ */
+export function normalizeYouTubeExternalUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('https://')) return trimmed
+  if (trimmed.startsWith('http://')) return `https://${trimmed.slice(7)}`
+  if (trimmed.startsWith('@')) return `https://www.youtube.com/${trimmed}`
+  if (/^(www\.|m\.)?youtube\.com\//i.test(trimmed) || /^youtu\.be\//i.test(trimmed)) {
+    return `https://${trimmed}`
+  }
+  return trimmed
+}
+
+/**
+ * Harici YouTube bağlantısını Tauri üzerinde Win32 ShellExecuteW, tarayıcıda window.open ile açar.
+ */
+export async function openExternalUrl(url: string): Promise<void> {
+  const clean = normalizeYouTubeExternalUrl(url)
+  if (!clean) return
+  if (!/^https:\/\//i.test(clean)) {
+    throw new Error('Yalnızca https:// bağlantıları açılabilir.')
+  }
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    await secureInvoke<void>('open_external_url', { url: clean })
+    return
+  }
+  window.open(clean, '_blank', 'noopener,noreferrer')
+}
+
 let activeIpcClient: FlowIpcClient = tauriIpcClient
 
 /**

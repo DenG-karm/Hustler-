@@ -20,7 +20,7 @@ import uuid
 import wave
 import zlib
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import Field
 import structlog
 
@@ -82,13 +82,19 @@ class ScriptRequest:
 
 @dataclass
 class StudioSubtitleStyle:
-    """Stüdyo SubtitleStyleConfig ile birebir alan adları (font/size/color/yPct/bgMode)."""
+    """Stüdyo SubtitleStyleConfig ile birebir alan adları (pro tipografi ve karaoke alanları dahil)."""
 
     font: Literal["impact", "sans", "serif", "mono", "pop"] = "impact"
     size: Literal["sm", "md", "lg", "xl"] = "lg"
     color: Annotated[str, Field(pattern=r"^#[0-9A-Fa-f]{6}$")] = "#FFE600"
     yPct: Annotated[int, Field(ge=10, le=95)] = 80
     bgMode: Literal["box", "outline"] = "box"
+    words_per_cue: Annotated[int, Field(ge=0, le=4)] = 1
+    active_color: str = ""
+    uppercase: bool = True
+    outline_px: Annotated[int, Field(ge=0, le=20)] = 6
+    bg_alpha: Annotated[int, Field(ge=0, le=100)] = 80
+    mask_source_caption: bool = False
 
 
 def _resolve_subtitle_style(style: Optional[StudioSubtitleStyle]) -> SubtitleStyle:
@@ -101,7 +107,18 @@ def _resolve_subtitle_style(style: Optional[StudioSubtitleStyle]) -> SubtitleSty
             alignment=5,
             margin_v=50,
         )
-    return SubtitleStyle.from_studio(style.font, style.size, style.color, style.yPct, style.bgMode)
+    return SubtitleStyle.from_studio(
+        style.font,
+        style.size,
+        style.color,
+        style.yPct,
+        style.bgMode,
+        words_per_cue=style.words_per_cue,
+        active_color=style.active_color,
+        uppercase=style.uppercase,
+        outline_px=style.outline_px,
+        bg_alpha=style.bg_alpha,
+    )
 
 
 @dataclass
@@ -283,16 +300,6 @@ def _write_valid_png(path: Path, width: int = 540, height: int = 960) -> None:
     path.write_bytes(png_bytes)
 
 
-def _write_valid_mp4_stub(path: Path) -> None:
-    """Yerel önizleme ve varlık kontrolü için ISO BMFF (ftyp/moov) başlığına sahip MP4 dosyası oluşturur."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_file() and path.stat().st_size > 32:
-        return
-    ftyp = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
-    mdat = b"\x00\x00\x00\x10mdat" + (b"\x00" * 8)
-    path.write_bytes(ftyp + mdat)
-
-
 @router.post("/script")
 async def generate_script(payload: ScriptRequest, request: Request) -> dict[str, object]:
     """
@@ -330,11 +337,11 @@ async def generate_script(payload: ScriptRequest, request: Request) -> dict[str,
     try:
         compiler = VisualPromptCompiler(active_llm)
         compiled = await compiler.compile_prompts(scene_narrations)
-        compiled_dict = {int(c["scene_index"]): str(c["final_prompt"]) for c in compiled}
+        compiled_dict = {int(str(c["scene_index"])): str(c["final_prompt"]) for c in compiled}
     except Exception as exc:
         logger.warning("VisualPromptCompiler yedek adaptöre geçiyor", error=str(exc))
         compiled = await VisualPromptCompiler(local_llm).compile_prompts(scene_narrations)
-        compiled_dict = {int(c["scene_index"]): str(c["final_prompt"]) for c in compiled}
+        compiled_dict = {int(str(c["scene_index"])): str(c["final_prompt"]) for c in compiled}
 
     scenes: list[dict[str, object]] = []
     for idx, narration in enumerate(scene_narrations, start=1):
@@ -543,11 +550,8 @@ async def prepare_assets(payload: AssetsRequest) -> dict[str, object]:
         if not assigned:
             continue
         p = Path(assigned)
-        if not p.exists():
-            if assigned.endswith(".png"):
-                _write_valid_png(p)
-            elif assigned.endswith(".mp4"):
-                _write_valid_mp4_stub(p)
+        if not p.exists() and assigned.endswith(".png"):
+            _write_valid_png(p)
 
     # SlotValidator kurtarma zinciri doğrulaması (9:16 1080x1920 hedef)
     template = _default_pipeline_template()
@@ -697,9 +701,15 @@ async def generate_preview(payload: PreviewRequest, request: Request) -> dict[st
         duration_sec=5.0,
     )
 
-    if shutil.which("ffmpeg"):
-        wav_path, ass_path = _ensure_pipeline_wav_and_ass(payload.script_id, 3.0)
-        clips = _build_pipeline_clips(3.0)
+    if not shutil.which("ffmpeg"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="FFmpeg motoru kullanılamıyor veya render başarısız oldu.",
+        )
+
+    wav_path, ass_path = _ensure_pipeline_wav_and_ass(payload.script_id, 3.0)
+    clips = _build_pipeline_clips(3.0)
+    try:
         await _run_timeline_encode(
             RenderProfile.DRAFT,
             clips,
@@ -710,8 +720,17 @@ async def generate_preview(payload: PreviewRequest, request: Request) -> dict[st
             encoder="libx264",
             cpu_budget=_get_cpu_budget(request),
         )
-    else:
-        _write_valid_mp4_stub(preview_path)
+    except RenderFailed as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="FFmpeg motoru kullanılamıyor veya render başarısız oldu.",
+        ) from exc
+
+    if not preview_path.is_file() or preview_path.stat().st_size <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="FFmpeg motoru kullanılamıyor veya render başarısız oldu.",
+        )
 
     return {
         "script_id": payload.script_id,
@@ -758,26 +777,32 @@ async def _execute_render_steps(
     render_prof = RenderProfile.FINAL if profile.upper() == "FINAL" else RenderProfile.DRAFT
     budget = cpu_budget or asyncio.Semaphore(1)
     used_enc = encoder
-    if shutil.which("ffmpeg"):
-        total_sec = 4.0
-        wav_path, ass_path = _ensure_pipeline_wav_and_ass(script_id, total_sec)
-        clips = _build_pipeline_clips(total_sec)
-        used_enc = await _encode_with_gpu_fallback(
-            render_prof,
-            clips,
-            wav_path,
-            ass_path,
-            out_path,
-            total_sec,
-            encoder,
-            budget,
-            repo,
-            broker,
-            job_id,
-            profile,
+    if not shutil.which("ffmpeg"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="FFmpeg motoru kullanılamıyor veya render başarısız oldu.",
         )
-    else:
-        _write_valid_mp4_stub(Path(out_path))
+
+    total_sec = 4.0
+    wav_path, ass_path = _ensure_pipeline_wav_and_ass(script_id, total_sec)
+    clips = _build_pipeline_clips(total_sec)
+    used_enc = await _encode_with_gpu_fallback(
+        render_prof,
+        clips,
+        wav_path,
+        ass_path,
+        out_path,
+        total_sec,
+        encoder,
+        budget,
+        repo,
+        broker,
+        job_id,
+        profile,
+    )
+    out_file = Path(out_path)
+    if not out_file.is_file() or out_file.stat().st_size <= 0:
+        raise RenderFailed("FFmpeg motoru kullanılamıyor veya render başarısız oldu.")
 
     with contextlib.suppress(JobStateError):
         await repo.update(
@@ -856,6 +881,11 @@ async def trigger_render(payload: RenderRequest, request: Request) -> dict[str, 
     db = getattr(request.app.state, "db", None)
     if not db:
         raise HTTPException(status_code=500, detail="DB not initialized")
+    if not shutil.which("ffmpeg"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="FFmpeg motoru kullanılamıyor veya render başarısız oldu.",
+        )
     repo = JobRepository(db)
     broker = getattr(request.app.state, "event_broker", None)
 
@@ -887,7 +917,7 @@ async def trigger_render(payload: RenderRequest, request: Request) -> dict[str, 
         except asyncio.CancelledError:
             await _handle_render_cancellation(job_id, repo, broker)
             raise
-        except RenderFailed as exc:
+        except (RenderFailed, HTTPException) as exc:
             await _handle_render_failure(job_id, repo, broker, exc)
         finally:
             if isinstance(running_jobs, dict):

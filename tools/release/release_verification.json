@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-10-17T16:54:39.065157+00:00",
+  "timestamp": "2026-11-16T12:13:49.399599+00:00",
   "expected_version": "1.0.0",
   "all_passed": true,
   "checks": [
@@ -18,7 +18,7 @@
     {
       "name": "5 Kronometreli Koşu Raporu",
       "passed": true,
-      "details": "5/5 koşu başarılı, Medyan: 1162.30 ms (Bütçe: <= 900000 ms)",
+      "details": "5/5 koşu başarılı, Medyan: 8361.58 ms (Bütçe: <= 900000 ms)",
       "errors": []
     },
     {
@@ -30,7 +30,7 @@
     {
       "name": "K-805 Güvenlik ve Lisans Kapısı",
       "passed": true,
-      "details": "gate_passed=True, açık_sorun=0, lisans_ihlali=0, taranan_paket=513",
+      "details": "gate_passed=True, açık_sorun=0, lisans_ihlali=0, taranan_paket=525",
       "errors": []
     }
   ]

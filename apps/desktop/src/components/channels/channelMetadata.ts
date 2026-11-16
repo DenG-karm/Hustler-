@@ -37,8 +37,66 @@ export function generateDefaultAiSummary(name: string, description: string, url:
   return `[KANAL]: ${n} (${h})\n[NİŞ]: ${(description || '').trim() || 'Analiz'}`
 }
 
+export function inferVideoDaysAgo(item: RealVideoItem): number | null {
+  if (typeof item.days_ago === 'number' && Number.isFinite(item.days_ago) && item.days_ago >= 0) {
+    return item.days_ago
+  }
+  const text = (item.published_text || '').trim().toLowerCase()
+  if (text) {
+    const match = text.match(/(\d+)/)
+    const n = match ? Number(match[1]) : 1
+    if (/yıl|year/.test(text)) return n * 365
+    if (/ay|month/.test(text)) return n * 30
+    if (/hafta|hf|week/.test(text)) return n * 7
+    if (/gün|gn|day/.test(text)) return n
+    if (/saat|sa|hour|dk|dakika|min|sn|saniye|sec/.test(text)) return 1
+  }
+  if (item.time_period === 'month') return 15
+  if (item.time_period === 'year') return 180
+  if (item.time_period === 'all_time' && text) return 730
+  return null
+}
+
+export function filterVideosByTimeRange(
+  list: RealVideoItem[],
+  timeCategory: '1_month' | '1_year' | 'all'
+): RealVideoItem[] {
+  if (timeCategory === 'all' || !list.length) return list
+  const maxDays = timeCategory === '1_month' ? 30 : 365
+  const dated = list.map((item) => ({ item, days: inferVideoDaysAgo(item) }))
+  if (!dated.some((d) => d.days != null)) return list
+  return dated.filter((d) => d.days != null && d.days <= maxDays).map((d) => d.item)
+}
+
 const EMPTY_LINE: LineChartData = { points: [], max_val: 0, min_val: 0, avg_val: 0, avg_val_formatted: '0', trend_direction: 'stable' }
 const EMPTY_SUM = { median_views: 0, median_views_formatted: '0', max_views: 0, max_views_formatted: '0', min_views: 0, total_views: 0, total_views_formatted: '0', sample_count: 0 }
+
+function computeTrendDirection(views: number[]): 'up' | 'down' | 'stable' {
+  const n = views.length
+  if (n < 2) return 'stable'
+  const meanX = (n - 1) / 2
+  const meanY = views.reduce((a, b) => a + b, 0) / n
+  let num = 0
+  let den = 0
+  for (let i = 0; i < n; i++) {
+    const dx = i - meanX
+    num += dx * (views[i] - meanY)
+    den += dx * dx
+  }
+  if (den <= 0) return 'stable'
+  const slope = num / den
+  const thresh = 0.05 * Math.max(1, ...views)
+  if (slope > thresh) return 'up'
+  if (slope < -thresh) return 'down'
+  return 'stable'
+}
+
+function computeMedian(values: number[]): number {
+  if (!values.length) return 0
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2)
+}
 
 function buildLineData(items: { id?: string | null; title?: string; type: 'video' | 'short'; views: number }[]): LineChartData {
   if (!items.length) return EMPTY_LINE
@@ -59,7 +117,7 @@ function buildLineData(items: { id?: string | null; title?: string; type: 'video
       rolling_avg_formatted: formatCount(rolling),
     }
   })
-  return { points, max_val: Math.max(...views), min_val: Math.min(...views), avg_val: avg, avg_val_formatted: formatCount(avg), trend_direction: 'stable' }
+  return { points, max_val: Math.max(...views), min_val: Math.min(...views), avg_val: avg, avg_val_formatted: formatCount(avg), trend_direction: computeTrendDirection(views) }
 }
 
 export function deriveFallbackAnalytics(videos: RealVideoItem[] = [], shorts: RealVideoItem[] = []): ChannelAnalytics {
@@ -73,6 +131,7 @@ export function deriveFallbackAnalytics(videos: RealVideoItem[] = [], shorts: Re
   const total = views.reduce((a, b) => a + b, 0)
   const max = Math.max(...views)
   const avg = Math.round(total / all.length)
+  const median = computeMedian(views)
   const outliers = [...all].sort((a, b) => b.views - a.views).slice(0, 6).map((item) => {
     const mult = avg > 0 ? Math.round((item.views / avg) * 100) / 100 : 1
     return { id: item.id || null, title: item.title, type: item.type, view_count: item.views, view_count_formatted: formatCount(item.views), multiplier: mult, multiplier_formatted: `${mult.toFixed(1)}x` }
@@ -97,6 +156,6 @@ export function deriveFallbackAnalytics(videos: RealVideoItem[] = [], shorts: Re
     pie_chart: { slices, total_views: total, total_views_formatted: formatCount(total) },
     outliers,
     view_tiers,
-    summary: { median_views: avg, median_views_formatted: formatCount(avg), max_views: max, max_views_formatted: formatCount(max), min_views: Math.min(...views), total_views: total, total_views_formatted: formatCount(total), sample_count: all.length },
+    summary: { median_views: median, median_views_formatted: formatCount(median), max_views: max, max_views_formatted: formatCount(max), min_views: Math.min(...views), total_views: total, total_views_formatted: formatCount(total), sample_count: all.length },
   }
 }

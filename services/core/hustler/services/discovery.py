@@ -1,4 +1,3 @@
-from typing import Any
 import structlog
 import time
 from services.core.hustler.adapters.youtube import YouTubeClient
@@ -25,7 +24,7 @@ class DiscoveryOrchestrator:
             )
         """)
 
-    async def run_discovery(self, topic: str, max_results: int = 50, score_threshold: float = 30.0) -> dict[str, Any]:
+    async def run_discovery(self, topic: str, max_results: int = 50, score_threshold: float = 30.0) -> dict[str, object]:
         """
         1. API/Cache üzerinden Shorts'ları çeker.
         2. Saf skorlama fonksiyonu üzerinden geçirir.
@@ -36,7 +35,11 @@ class DiscoveryOrchestrator:
         
         # 1. Arama (Search)
         search_results = [item async for item in self.youtube.search_shorts(topic, max_results)]
-        video_ids = [item["id"]["videoId"] for item in search_results if "videoId" in item["id"]]
+        video_ids: list[str] = []
+        for item in search_results:
+            raw_id = item.get("id")
+            if isinstance(raw_id, dict) and raw_id.get("videoId"):
+                video_ids.append(str(raw_id["videoId"]))
         
         if not video_ids:
             logger.warning("Keşfedilecek video bulunamadı", topic=topic)
@@ -54,14 +57,16 @@ class DiscoveryOrchestrator:
         winning_videos = []
         
         for item in details:
-            vid = item["id"]
-            snippet = item.get("snippet", {})
-            stats = item.get("statistics", {})
+            vid = str(item.get("id") or "")
+            raw_snippet = item.get("snippet")
+            raw_stats = item.get("statistics")
+            snippet = raw_snippet if isinstance(raw_snippet, dict) else {}
+            stats = raw_stats if isinstance(raw_stats, dict) else {}
             
-            pub_at = snippet.get("publishedAt", "")
-            views = int(stats.get("viewCount", 0))
-            likes = int(stats.get("likeCount", 0))
-            comments = int(stats.get("commentCount", 0))
+            pub_at = str(snippet.get("publishedAt") or "")
+            views = int(str(stats.get("viewCount") or 0))
+            likes = int(str(stats.get("likeCount") or 0))
+            comments = int(str(stats.get("commentCount") or 0))
             
             # Saf Domain Katmanı Çağrısı (Yan etkisiz skorlama)
             score = calculate_score(pub_at, views, likes, comments)

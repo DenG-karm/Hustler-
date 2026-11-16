@@ -39,6 +39,7 @@ export interface ChannelSlice {
   createChannel: (payload: ChannelCreatePayload) => Promise<ChannelItem | null>
   deleteChannel: (id: string) => Promise<void>
   selectChannel: (id: string | null) => void
+  updateChannel: (channelId: string, patch: { name?: string; description?: string }) => Promise<boolean>
   updateChannelSummary: (channelId: string, aiSummary: string) => Promise<void>
   fetchChannelLiveStats: (channelId: string, refresh?: boolean) => Promise<ChannelLiveStats | null>
   researchChannelContent: (channelId: string, query: string) => Promise<void>
@@ -102,15 +103,9 @@ export const createChannelSlice: StateCreator<FlowState, [], [], ChannelSlice> =
         return
       }
       const rawChannels = Array.isArray(resp.body) ? resp.body : []
-      let savedMap: Record<string, string> = {}
-      try {
-        savedMap = JSON.parse(localStorage.getItem('hustler_ai_summaries_v1') || '{}') as Record<string, string>
-      } catch {
-        /* ignore */
-      }
       const channels = rawChannels.map((ch: ChannelItem) => ({
         ...ch,
-        ai_summary: ch.ai_summary || savedMap[ch.id] || generateDefaultAiSummary(ch.name, ch.description, ch.channel_url),
+        ai_summary: ch.ai_summary || generateDefaultAiSummary(ch.name, ch.description, ch.channel_url),
       }))
       const { activeChannelId } = get()
       const stillExists = activeChannelId ? channels.some((c) => c.id === activeChannelId) : true
@@ -163,14 +158,55 @@ export const createChannelSlice: StateCreator<FlowState, [], [], ChannelSlice> =
     }
   },
 
+  updateChannel: async (channelId: string, patch: { name?: string; description?: string }) => {
+    const cleanPatch = {
+      ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+      ...(patch.description !== undefined ? { description: patch.description.trim() } : {}),
+    }
+    const prevChannels = get().channels
+    set((s) => ({
+      channels: s.channels.map((c) => (c.id === channelId ? { ...c, ...cleanPatch } : c)),
+    }))
+    const client = getIpcClient()
+    if (!client.proxyRequest) return true
+    try {
+      const resp = await client.proxyRequest('PATCH', `/api/v1/channels/${encodeURIComponent(channelId)}`, cleanPatch)
+      if (isFailed(resp)) {
+        set({ channels: prevChannels })
+        surfaceError(set, resp)
+        return false
+      }
+      const updated = resp.body as Partial<ChannelItem> | undefined
+      if (updated && updated.id) {
+        set((s) => ({
+          channels: s.channels.map((c) => (c.id === channelId ? { ...c, ...updated } : c)),
+        }))
+      }
+      get().addToast({ title: 'Kanal Güncellendi', message: 'Kanal bilgileri SQLite veritabanına kaydedildi.', code: 'CHANNEL_UPDATED' })
+      return true
+    } catch (err: unknown) {
+      set({ channels: prevChannels })
+      surfaceError(set, err)
+      return false
+    }
+  },
+
   updateChannelSummary: async (channelId: string, aiSummary: string) => {
     set((s) => ({ channels: s.channels.map((c) => (c.id === channelId ? { ...c, ai_summary: aiSummary } : c)) }))
+    const client = getIpcClient()
+    if (!client.proxyRequest) return
     try {
-      const savedMap = JSON.parse(localStorage.getItem('hustler_ai_summaries_v1') || '{}') as Record<string, string>
-      savedMap[channelId] = aiSummary
-      localStorage.setItem('hustler_ai_summaries_v1', JSON.stringify(savedMap))
-      get().addToast({ title: 'AI Algısı Güncellendi', message: 'Kanal profili kaydedildi.', code: 'CHANNEL_SUMMARY_UPDATED' })
-    } catch { /* ignore */ }
+      const resp = await client.proxyRequest('PATCH', `/api/v1/channels/${encodeURIComponent(channelId)}`, {
+        ai_summary: aiSummary,
+      })
+      if (isFailed(resp)) {
+        surfaceError(set, resp)
+        return
+      }
+      get().addToast({ title: 'AI Algısı Güncellendi', message: 'Kanal profili SQLite veritabanına kaydedildi.', code: 'CHANNEL_SUMMARY_UPDATED' })
+    } catch (err: unknown) {
+      surfaceError(set, err)
+    }
   },
 
   deleteChannel: async (id: string) => {
@@ -302,7 +338,7 @@ export const createChannelSlice: StateCreator<FlowState, [], [], ChannelSlice> =
       preview: createInitialPreviewData(),
       render: createInitialRenderData(),
       currentStep: 'SCRIPT',
-      activeView: 'pipeline',
+      activeView: 'channels',
       errorMessage: null,
     })
 
