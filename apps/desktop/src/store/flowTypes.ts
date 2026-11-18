@@ -366,6 +366,7 @@ export interface RealVideoItem {
   duration: number | null
   channel_name?: string | null
   published_text?: string | null
+  publish_date?: string | null
   days_ago?: number | null
   time_period?: 'month' | 'year' | 'all_time' | null
 }

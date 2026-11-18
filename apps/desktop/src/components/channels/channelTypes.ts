@@ -93,6 +93,18 @@ export interface TemplateDna {
   has_burned_captions?: boolean
 }
 
+export interface ChannelMediaAsset {
+  id: string
+  channel_id: string
+  asset_kind: 'broll_video' | 'broll_image' | 'bgm'
+  label: string
+  tags: string[]
+  file_path: string
+  duration_sec: number
+  has_audio: boolean
+  created_at: number
+}
+
 export interface TemplateSlotItem {
   slot_id: string
   label: string

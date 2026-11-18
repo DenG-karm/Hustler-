@@ -3,7 +3,7 @@ import { useFlowStore } from '../store/flowStore'
 import { setIpcClient, type FlowIpcClient, type ChannelItem } from '../lib/ipc'
 import type { DiscoveryItem } from '../store/flowTypes'
 import { deriveGlobalViralPrototypes } from '../components/channels/globalPrototypes'
-import { filterVideosByTimeRange, inferVideoDaysAgo } from '../components/channels/channelMetadata'
+import { filterVideosByTimeRange, inferVideoDaysAgo, partitionVideosByTimeRange } from '../components/channels/channelMetadata'
 
 describe('Zustand Channel Slice ve Akış Köprüsü Testleri', () => {
   const mockChannels: ChannelItem[] = [
@@ -201,9 +201,35 @@ describe('Zustand Channel Slice ve Akış Köprüsü Testleri', () => {
 
     expect(realProtos).toHaveLength(2)
     expect(realProtos[0].id).toBe('bm_real_1')
+    expect(realProtos[0].categoryLabel).toBe('Dış Referans')
     expect(realProtos[0].globalViewsFormatted).toBe('120.0K İzlenme')
     expect(realProtos[1].id).toBe('v_real_1')
     expect(realProtos[1].globalViewsFormatted).toBe('45.0K İzlenme')
+
+    const onlyExternal = deriveGlobalViralPrototypes('Test Kanal', 'Bilim', 'https://youtube.com/@test', [], {
+      channel_id: 'chn_101',
+      channel_name: 'Test Kanal',
+      channel_url: 'https://youtube.com/@test',
+      avatar_url: null,
+      description: 'Bilim',
+      subscribers: 1000,
+      subscribers_formatted: '1.0K',
+      videos: [],
+      shorts: [
+        { id: 'own_sh_1', type: 'short', title: 'Kendi Shortum', url: 'https://www.youtube.com/shorts/own_sh_1', view_count: 99999, duration: 30 },
+      ],
+      niche_benchmarks: [
+        { video_id: 'ext_sh_1', title: 'Dış Shorts Referans', view_count: 50000, duration: 32, duration_text: '0:32', format: 'short', channel_name: 'Başka Kanal' },
+      ],
+      total_fetched_videos: 0,
+      total_fetched_shorts: 1,
+      avg_views_sample: 99999,
+      avg_views_formatted: '100.0K',
+      is_live: true,
+      fetched_at: Date.now(),
+    })
+    expect(onlyExternal.some((p) => p.id === 'own_sh_1')).toBe(false)
+    expect(onlyExternal.map((p) => p.id)).toEqual(['ext_sh_1'])
   })
 
   it('deriveGlobalViralPrototypes liveStats.shorts öğesinde published_text yokken sabit Kanal yerine gerçek kanal adını döndürmelidir', () => {
@@ -282,6 +308,26 @@ describe('Zustand Channel Slice ve Akış Köprüsü Testleri', () => {
     expect(filterVideosByTimeRange(sample, '1_month').map((x) => x.id)).toEqual(['v_week'])
     expect(filterVideosByTimeRange(sample, '1_year').map((x) => x.id)).toEqual(['v_week', 'v_halfyear'])
     expect(filterVideosByTimeRange(sample, 'all').map((x) => x.id)).toEqual(['v_week', 'v_halfyear', 'v_old'])
+
+    // Tarihsiz öğeler 1_month/1_year filtresinde [] döner; publish_date bugüne göre gün hesaplar
+    const undated = [
+      { id: 'u1', type: 'video' as const, title: 'Tarihsiz', url: null, view_count: 500, duration: 90, published_text: null },
+    ]
+    expect(filterVideosByTimeRange(undated, '1_month')).toEqual([])
+    expect(filterVideosByTimeRange(undated, '1_year')).toEqual([])
+
+    const tenDaysAgo = new Date()
+    tenDaysAgo.setDate(tenDaysAgo.getDate() - 10)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const iso10 = `${tenDaysAgo.getFullYear()}-${pad(tenDaysAgo.getMonth() + 1)}-${pad(tenDaysAgo.getDate())}`
+    expect(inferVideoDaysAgo({ id: 'p1', type: 'short', title: 'Tarihli', url: null, view_count: 100, duration: 30, publish_date: iso10 })).toBe(10)
+    expect(inferVideoDaysAgo({ id: 'p2', type: 'short', title: 'Canlı', url: null, view_count: 100, duration: 30, published_text: 'yayında' })).toBe(1)
+    expect(inferVideoDaysAgo({ id: 'p3', type: 'short', title: 'Saatlik', url: null, view_count: 100, duration: 30, published_text: '3 sa. önce' })).toBe(1)
+
+    const part = partitionVideosByTimeRange([...sample, ...undated], '1_month')
+    expect(part.visible.map((x) => x.id)).toEqual(['v_week'])
+    expect(part.undatedCount).toBe(1)
+    expect(part.outOfRangeCount).toBe(2)
   })
 
   it('updateChannel kanal açıklamasını PATCH /api/v1/channels/:id ile güncelleyip storea yazmalıdır', async () => {

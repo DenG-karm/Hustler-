@@ -236,3 +236,11 @@ class SystemConfigUpdateRequest:
     gemini_api_key: Optional[str] = None
     groq_api_key: Optional[str] = None
     elevenlabs_api_key: Optional[str] = None
+
+
+@dataclass
+class MediaAssetCreateRequest:
+    asset_kind: Literal["broll_video", "broll_image", "bgm"]
+    file_path: Annotated[str, Field(min_length=1)]
+    label: str = ""
+    tags: list[str] = field(default_factory=list)

@@ -9,7 +9,7 @@ import { ChannelTemplatesTab } from './ChannelTemplatesTab'
 import { TimeFilterBar, VideoPerformanceTable } from './ChannelWorkspaceCards'
 import { DraggableChannelCard, type Position } from './DraggableChannelCard'
 import { ShortsProductionStudio } from './ShortsProductionStudio'
-import { deriveFallbackAnalytics, filterVideosByTimeRange, formatCount } from './channelMetadata'
+import { deriveFallbackAnalytics, formatCount, partitionVideosByTimeRange } from './channelMetadata'
 import {
   BTN_OUT,
   B_BOX,
@@ -111,8 +111,10 @@ export const ChannelsScreen: FC = () => {
 
   const rawLongVideos: RealVideoItem[] = useMemo(() => (liveStats?.videos || []).map((v) => ({ ...v, type: 'video' })), [liveStats])
   const rawShortVideos: RealVideoItem[] = useMemo(() => (liveStats?.shorts || []).map((s) => ({ ...s, type: 'short' })), [liveStats])
-  const filteredLongVideos = useMemo(() => filterVideosByTimeRange(rawLongVideos, timeCategory), [rawLongVideos, timeCategory])
-  const filteredShortVideos = useMemo(() => filterVideosByTimeRange(rawShortVideos, timeCategory), [rawShortVideos, timeCategory])
+  const longPartition = useMemo(() => partitionVideosByTimeRange(rawLongVideos, timeCategory), [rawLongVideos, timeCategory])
+  const shortPartition = useMemo(() => partitionVideosByTimeRange(rawShortVideos, timeCategory), [rawShortVideos, timeCategory])
+  const filteredLongVideos = longPartition.visible
+  const filteredShortVideos = shortPartition.visible
   const filteredAllVideos: RealVideoItem[] = useMemo(() => [...filteredLongVideos, ...filteredShortVideos], [filteredLongVideos, filteredShortVideos])
   const prototypes = useMemo(
     () => (activeChannel ? deriveGlobalViralPrototypes(activeChannel.name, activeChannel.description || '', activeChannel.channel_url, channelIdeas, liveStats) : []),
@@ -339,8 +341,8 @@ export const ChannelsScreen: FC = () => {
               {activeWorkspaceTab === 'tables' && (
                 <div className="space-y-5">
                   <TimeFilterBar value={timeCategory} onChange={setTimeCategory} />
-                  <VideoPerformanceTable title="Uzun Videolar" subtitle="Yatay videolar." countLabel={`${filteredLongVideos.length} Video`} badgeText="VİDEO" badgeColor="blue" videos={filteredLongVideos} isLoading={isLiveStatsLoading} emptyMessage="Yok" />
-                  <VideoPerformanceTable title="Shorts Videoları" subtitle="9:16 videolar." countLabel={`${filteredShortVideos.length} Shorts`} badgeText="SHORTS" badgeColor="cyan" videos={filteredShortVideos} isLoading={isLiveStatsLoading} emptyMessage="Yok" onCloneAsTemplate={(v) => { if (v.url) void studio.handleCloneTemplateFromUrl(v.url, () => setActiveWorkspaceTab('templates'), v.title) }} />
+                  <VideoPerformanceTable title="Uzun Videolar" subtitle="Yatay videolar." countLabel={`${filteredLongVideos.length} Video`} badgeText="VİDEO" badgeColor="blue" videos={filteredLongVideos} isLoading={isLiveStatsLoading} emptyMessage="Seçili zaman aralığında eşleşen video yok." undatedCount={longPartition.undatedCount} timeCategory={timeCategory} />
+                  <VideoPerformanceTable title="Shorts Videoları" subtitle="9:16 videolar." countLabel={`${filteredShortVideos.length} Shorts`} badgeText="SHORTS" badgeColor="cyan" videos={filteredShortVideos} isLoading={isLiveStatsLoading} emptyMessage="Seçili zaman aralığında eşleşen video yok." undatedCount={shortPartition.undatedCount} timeCategory={timeCategory} onCloneAsTemplate={(v) => { if (v.url) void studio.handleCloneTemplateFromUrl(v.url, () => setActiveWorkspaceTab('templates'), v.title) }} />
                 </div>
               )}
 
@@ -381,6 +383,10 @@ export const ChannelsScreen: FC = () => {
                   isCloningUrl={studio.isCloningUrl}
                   onCloneTemplateFromUrl={(u) => void studio.handleCloneTemplateFromUrl(u, () => setActiveWorkspaceTab('templates'))}
                   nlePresets={studio.nlePresets}
+                  channelAssets={studio.channelAssets}
+                  isPoolBusy={studio.isPoolBusy}
+                  onAddPoolAsset={(k) => void studio.handleAddPoolAsset(k)}
+                  onDeletePoolAsset={(id) => void studio.handleDeletePoolAsset(id)}
                 />
               )}
             </div>

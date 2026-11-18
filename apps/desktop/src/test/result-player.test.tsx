@@ -6,7 +6,9 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: vi.fn(
 import { invoke } from '@tauri-apps/api/core'
 import { ShortsProductionStudio } from '../components/channels/ShortsProductionStudio'
 import { ChannelsScreen, type ChannelShortsTemplate } from '../components/channels/ChannelsScreen'
-import { VideoPerformanceTable, ProtoCard } from '../components/channels/ChannelWorkspaceCards'
+import { TimeFilterBar, VideoPerformanceTable, ProtoCard } from '../components/channels/ChannelWorkspaceCards'
+import { ChannelMediaPoolCard } from '../components/channels/ChannelMediaPoolCard'
+import { ChannelPrototypesTab } from '../components/channels/ChannelPrototypesTab'
 import { ChannelProfileSidebar, ChannelAnalyticsTab } from '../components/channels/ChannelProfileSidebar'
 import { computeDurationBrackets } from '../components/channels/charts/ChannelPerformanceCharts'
 import { DraggableChannelCard } from '../components/channels/DraggableChannelCard'
@@ -967,5 +969,107 @@ describe('Tek Stüdyo Sahne Senkronizasyonu ve WYSIWYG Tuval (Görev 5.3 - 5.4)'
     } finally {
       delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
     }
+  })
+
+  it('ChannelMediaPoolCard varlık ekler ve siler', () => {
+    const onAddAsset = vi.fn()
+    const onDeleteAsset = vi.fn()
+
+    render(
+      <ChannelMediaPoolCard
+        assets={[
+          {
+            id: 'ast_1',
+            channel_id: 'ch_1',
+            asset_kind: 'broll_video',
+            label: 'Uzay Döngüsü',
+            tags: [],
+            file_path: 'pool/space.mp4',
+            duration_sec: 8.5,
+            has_audio: false,
+            created_at: 1,
+          },
+          {
+            id: 'ast_2',
+            channel_id: 'ch_1',
+            asset_kind: 'bgm',
+            label: 'Epik Synth',
+            tags: [],
+            file_path: 'pool/synth.mp3',
+            duration_sec: 22,
+            has_audio: true,
+            created_at: 2,
+          },
+        ]}
+        onAddAsset={onAddAsset}
+        onDeleteAsset={onDeleteAsset}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '+ BGM Müzik' }))
+    expect(onAddAsset).toHaveBeenCalledWith('bgm')
+    fireEvent.click(screen.getAllByLabelText('Varlığı Kaldır')[0])
+    expect(onDeleteAsset).toHaveBeenCalledWith('ast_1')
+  })
+
+  it('ChannelPrototypesTab Shorts filtresindeyken Ara sorgusunu #shorts ile zenginleştirir', async () => {
+    const onResearch = vi.fn().mockResolvedValue(undefined)
+    render(
+      <ChannelPrototypesTab
+        activeChannel={{ id: 'ch_1', name: 'Bilim', channel_url: 'https://youtube.com/@bilim', description: 'Bilim', created_at: 1, metrics: { total_scripts: 0, total_research: 0 } }}
+        prototypesCount={0}
+        shortsPrototypesCount={0}
+        filteredCount={0}
+        paginatedPrototypes={[]}
+        safePrototypePage={1}
+        totalPrototypePages={1}
+        prototypeFormatFilter="short"
+        setPrototypeFormatFilter={noop}
+        setPrototypePage={noop}
+        query="kara delikler"
+        setQuery={noop}
+        hasChannelIdeas={false}
+        isLiveStatsLoading={false}
+        isChannelResearching={false}
+        onResearch={onResearch}
+        onOpenStudioWithProto={noop}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Ara' }))
+    await waitFor(() => expect(onResearch).toHaveBeenCalledWith('kara delikler #shorts'))
+  })
+
+  it('VideoPerformanceTable Son sıralamasını tarihsizleri sona atarak uygular, undatedCount notunu ve TimeFilterBar rozetini gösterir', () => {
+    render(
+      <div>
+        <TimeFilterBar value="1_month" onChange={noop} />
+        <VideoPerformanceTable
+          title="Uzun Videolar"
+          subtitle="Test"
+          countLabel="3 Video"
+          badgeText="VİDEO"
+          badgeColor="blue"
+          videos={[
+            { id: 'v_nodate', type: 'video', title: 'Tarihsiz Yüksek', url: null, view_count: 90000, duration: 120 },
+            { id: 'v_old', type: 'video', title: 'Eski Video', url: null, view_count: 50000, duration: 120, days_ago: 45, publish_date: '2026-10-04' },
+            { id: 'v_new', type: 'video', title: 'Yeni Video', url: null, view_count: 10000, duration: 120, days_ago: 2, published_text: '2 gün önce' },
+          ]}
+          isLoading={false}
+          emptyMessage="Seçili zaman aralığında eşleşen video yok."
+          undatedCount={4}
+          timeCategory="1_month"
+        />
+      </div>,
+    )
+
+    expect(screen.getByText('Son 30 Gün')).toBeTruthy()
+    expect(screen.getByText('2026-10-04')).toBeTruthy()
+    expect(screen.getByText('Tarihi doğrulanamayan 4 içerik bu aralık filtresi dışında tutuldu.')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Son' }))
+    const rows = screen.getAllByRole('row').slice(1)
+    expect(rows[0].textContent).toContain('Yeni Video')
+    expect(rows[1].textContent).toContain('Eski Video')
+    expect(rows[2].textContent).toContain('Tarihsiz Yüksek')
   })
 })

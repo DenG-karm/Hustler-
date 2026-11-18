@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import re
@@ -9,7 +10,10 @@ import urllib.request
 from collections import Counter
 import structlog
 import yt_dlp
-from services.core.hustler.discovery.service import _search_youtube_ytdlp_sync
+from services.core.hustler.discovery.service import (
+    _search_youtube_shorts_sync,
+    _search_youtube_ytdlp_sync,
+)
 from services.core.hustler.services.channel_analytics import compute_channel_analytics
 
 logger = structlog.get_logger()
@@ -23,13 +27,26 @@ _STOPWORDS: set[str] = {
 }
 
 
+def _brand_exclude_tokens(channel_name: str, channel_url: str = "") -> set[str]:
+    exclude: set[str] = set()
+    handle = _extract_handle_slug(channel_url).lstrip("@") if channel_url else ""
+    for src in (channel_name, handle):
+        for tok in re.findall(r"[a-zA-ZçğıöşüÇĞİÖŞÜ0-9]{3,}", src.lower()):
+            exclude.add(tok)
+        joined = re.sub(r"[^a-zA-ZçğıöşüÇĞİÖŞÜ0-9]", "", src.lower())
+        if len(joined) >= 3:
+            exclude.add(joined)
+    return exclude
+
+
 def infer_channel_niche_query(
     channel_name: str,
     description: str,
     videos: list[dict[str, object]],
     shorts: list[dict[str, object]],
+    channel_url: str = "",
 ) -> str:
-    """Kanalın gerçek video/Shorts başlıklarından ve açıklamasından gerçek niş arama sorgusunu çıkarır."""
+    """Kanalın gerçek video/Shorts başlıklarından ve açıklamasından marka dışı niş arama sorgusunu çıkarır."""
     combined = sorted(
         videos + shorts,
         key=lambda x: int(str(x.get("view_count") or 0)),
@@ -42,24 +59,38 @@ def infer_channel_niche_query(
             corpus.append(t)
     if description:
         corpus.append(description[:200])
-    if channel_name:
-        corpus.append(channel_name)
 
+    exclude = _brand_exclude_tokens(channel_name, channel_url)
     words: list[str] = []
     for text in corpus:
         for token in re.findall(r"[a-zA-ZçğıöşüÇĞİÖŞÜ0-9]{3,}", text.lower()):
-            if token not in _STOPWORDS and not token.isdigit():
+            if token not in _STOPWORDS and token not in exclude and not token.isdigit():
                 words.append(token)
 
     if not words:
-        return (channel_name or description or "popüler bilim").strip()[:50]
+        clean_desc = " ".join(
+            w for w in (description or "").split()
+            if re.sub(r"[^a-zA-ZçğıöşüÇĞİÖŞÜ0-9]", "", w.lower()) not in exclude
+        )
+        return (clean_desc or "popüler bilim").strip()[:50]
 
     top_terms = [w for w, _ in Counter(words).most_common(4)]
     return " ".join(top_terms)
 
 # 30 dakikalık in-memory önbellek (YouTube istek sınırlarını ve gecikmeyi önler)
 _STATS_CACHE: dict[str, tuple[float, dict[str, object]]] = {}
+_PUBLISH_DATE_CACHE: dict[str, str] = {}
 CACHE_TTL_SECONDS = 1800.0
+_VIDEO_ID_RE = re.compile(r"[a-zA-Z0-9_-]{6,32}")
+_TIME_UNIT_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"(?<!\w)(?:yıl|years?|yrs?)(?!\w)"), 365),
+    (re.compile(r"(?<!\w)(?:ay|months?|mos?)(?!\w)"), 30),
+    (re.compile(r"(?<!\w)(?:hafta|hf|weeks?|wks?)(?!\w)"), 7),
+    (re.compile(r"(?<!\w)(?:gün|gn|days?)(?!\w)"), 1),
+    (re.compile(r"(?<!\w)(?:saat|sa|hours?|hrs?|dakika|dk|minutes?|mins?|saniye|sn|seconds?|secs?)(?!\w)"), 0),
+)
+_RECENT_LIVE_RE = re.compile(r"(?<!\w)(?:yayında|canlı|live|streamed|az önce|just now|bugün|today)(?!\w)")
+_YESTERDAY_RE = re.compile(r"(?<!\w)(?:dün|yesterday)(?!\w)")
 
 
 def format_count(count: int | float | None) -> str:
@@ -83,37 +114,42 @@ def _parse_time_text_to_days(text: str | None) -> int:
     """
     if not text:
         return 9999
-    t = text.lower()
+    t = text.strip().lower()
+    if _YESTERDAY_RE.search(t):
+        return 1
     m = re.search(r"(\d+)", t)
     num = int(m.group(1)) if m else 1
-    if any(w in t for w in ["yıl", "year"]):
-        return num * 365
-    if any(w in t for w in ["ay", "month"]):
-        return num * 30
-    if any(w in t for w in ["hafta", "hf", "week"]):
-        return num * 7
-    if any(w in t for w in ["gün", "gn", "day"]):
-        return num
-    if any(w in t for w in ["saat", "sa", "hour", "dk", "dakika", "min", "sn", "saniye", "sec"]):
+    for pat, mult in _TIME_UNIT_PATTERNS:
+        if pat.search(t):
+            return 1 if mult == 0 else num * mult
+    if _RECENT_LIVE_RE.search(t):
         return 1
     return 1
 
 
-def _resolve_entry_days_ago(entry: dict[str, object], t_text: str | None, now_ts: float) -> int | None:
-    if t_text:
-        return _parse_time_text_to_days(t_text)
+def _resolve_entry_publish_info(
+    entry: dict[str, object], t_text: str | None, now_ts: float
+) -> tuple[int | None, str | None]:
     raw_ts = entry.get("timestamp") or entry.get("release_timestamp")
     if isinstance(raw_ts, (int, float)) and raw_ts > 0:
-        return max(1, int((now_ts - float(raw_ts)) // 86400))
+        dt_obj = datetime.fromtimestamp(float(raw_ts), tz=timezone.utc).date()
+        now_date = datetime.fromtimestamp(now_ts, tz=timezone.utc).date()
+        return max(1, (now_date - dt_obj).days), dt_obj.isoformat()
     upload_date = str(entry.get("upload_date") or "").strip()
     if len(upload_date) == 8 and upload_date.isdigit():
         try:
-            dt = datetime.strptime(upload_date, "%Y%m%d").replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(upload_date, "%Y%m%d").replace(tzinfo=timezone.utc).date()
             now_date = datetime.fromtimestamp(now_ts, tz=timezone.utc).date()
-            return max(1, (now_date - dt.date()).days)
+            return max(1, (now_date - dt).days), dt.isoformat()
         except ValueError:
-            return None
-    return None
+            pass
+    if t_text:
+        return _parse_time_text_to_days(t_text), None
+    return None, None
+
+
+def _resolve_entry_days_ago(entry: dict[str, object], t_text: str | None, now_ts: float) -> int | None:
+    return _resolve_entry_publish_info(entry, t_text, now_ts)[0]
 
 
 def _parse_int_from_text(text: str | None) -> int | None:
@@ -267,6 +303,70 @@ def _clean_channel_name(raw_info: dict[str, object], base_url: str) -> str:
     return raw or _extract_handle_slug(base_url)
 
 
+def _fetch_video_publish_date_sync(video_id: str, is_short: bool) -> str | None:
+    vid = video_id.strip()
+    if not _VIDEO_ID_RE.fullmatch(vid):
+        return None
+    cached = _PUBLISH_DATE_CACHE.get(vid)
+    if cached is not None:
+        return cached
+    page_url = f"https://www.youtube.com/{'shorts/' if is_short else 'watch?v='}{vid}"
+    req = urllib.request.Request(
+        page_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.6261.94 Safari/537.36",
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+    m = re.search(r'"publishDate"\s*:\s*"(\d{4}-\d{2}-\d{2})"', html) or re.search(
+        r'<meta\s+itemprop="uploadDate"\s+content="(\d{4}-\d{2}-\d{2})', html
+    )
+    if not m:
+        return None
+    date_str = m.group(1)
+    _PUBLISH_DATE_CACHE[vid] = date_str
+    return date_str
+
+
+def _apply_publish_date(item: dict[str, object], pub_date: str, now_ts: float) -> None:
+    try:
+        dt = datetime.strptime(pub_date, "%Y-%m-%d").replace(tzinfo=timezone.utc).date()
+    except ValueError:
+        return
+    now_date = datetime.fromtimestamp(now_ts, tz=timezone.utc).date()
+    days_ago = max(1, (now_date - dt).days)
+    default_text, time_period = _format_days_ago_text(days_ago)
+    item["publish_date"] = pub_date
+    item["days_ago"] = days_ago
+    item["time_period"] = time_period
+    if not item.get("published_text"):
+        item["published_text"] = default_text
+
+
+def _enrich_missing_dates(items: list[dict[str, object]], now_ts: float, limit: int = 30) -> None:
+    targets: list[dict[str, object]] = []
+    for item in items:
+        if item.get("publish_date"):
+            continue
+        vid = str(item.get("id") or "").strip()
+        if _VIDEO_ID_RE.fullmatch(vid):
+            targets.append(item)
+            if len(targets) >= limit:
+                break
+    if not targets:
+        return
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        dates = list(pool.map(lambda it: _fetch_video_publish_date_sync(str(it["id"]), it.get("type") == "short"), targets))
+    for item, pub_date in zip(targets, dates):
+        if pub_date:
+            _apply_publish_date(item, pub_date, now_ts)
+
+
 def _extract_tab_entries(
     tab_url: str,
     item_type: str,
@@ -276,7 +376,7 @@ def _extract_tab_entries(
     items: list[dict[str, object]] = []
     opts = {
         "extract_flat": True,
-        "playlist_items": "1:50",
+        "playlist_items": "1:100",
         "quiet": True,
         "skip_download": True,
         "no_warnings": True,
@@ -291,7 +391,7 @@ def _extract_tab_entries(
                     continue
                 v_id = entry.get("id")
                 t_text = time_map.get(str(v_id)) if v_id else None
-                days_ago = _resolve_entry_days_ago(entry, t_text, now_ts)
+                days_ago, publish_date = _resolve_entry_publish_info(entry, t_text, now_ts)
                 default_text, time_period = _format_days_ago_text(days_ago)
                 url_prefix = "shorts/" if item_type == "short" else "watch?v="
                 entry_channel = (
@@ -307,12 +407,66 @@ def _extract_tab_entries(
                     "duration": entry.get("duration"),
                     "channel_name": entry_channel,
                     "published_text": t_text or default_text,
+                    "publish_date": publish_date,
                     "days_ago": days_ago,
                     "time_period": time_period,
                 })
     except Exception as err:
         logger.warning("yt_dlp_channel_tab_extract_failed", url=tab_url, error=str(err))
+    _enrich_missing_dates(items, now_ts, limit=30)
     return items
+
+
+def _norm_channel_token(raw: str) -> str:
+    return re.sub(r"[\s@._-]+", "", raw.strip().lower())
+
+
+def _is_same_channel(
+    item: dict[str, object],
+    target_channel_id: str,
+    target_channel_name: str,
+    target_handle: str,
+    own_video_ids: set[str],
+) -> bool:
+    vid = str(item.get("video_id") or item.get("id") or "").strip()
+    if vid and vid in own_video_ids:
+        return True
+    item_cid = str(item.get("channel_id") or "").strip()
+    if target_channel_id and item_cid and item_cid == target_channel_id.strip():
+        return True
+    targets = {t for t in (_norm_channel_token(target_channel_name), _norm_channel_token(target_handle)) if t}
+    if not targets:
+        return False
+    handle_from_url = _extract_handle_slug(str(item.get("channel_url") or ""))
+    candidates = (
+        str(item.get("channel_name") or ""),
+        str(item.get("uploader_id") or ""),
+        handle_from_url,
+    )
+    return any(_norm_channel_token(c) in targets for c in candidates if _norm_channel_token(c))
+
+
+def _collect_external_benchmarks(
+    niche_query: str,
+    channel_id: str,
+    channel_name: str,
+    base_url: str,
+    own_videos: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    if not niche_query:
+        return []
+    own_ids = {str(v.get("id") or "") for v in own_videos if v.get("id")}
+    target_handle = _extract_handle_slug(base_url)
+    raw = _search_youtube_shorts_sync(niche_query, max_results=14) + _search_youtube_ytdlp_sync(niche_query, max_results=6)
+    seen: set[str] = set()
+    benchmarks: list[dict[str, object]] = []
+    for item in raw:
+        vid = str(item.get("video_id") or item.get("id") or "")
+        if not vid or vid in seen or _is_same_channel(item, channel_id, channel_name, target_handle, own_ids):
+            continue
+        seen.add(vid)
+        benchmarks.append(item)
+    return benchmarks
 
 
 def _extract_channel_sync(channel_url: str) -> dict[str, object]:
@@ -367,8 +521,10 @@ def _extract_channel_sync(channel_url: str) -> dict[str, object]:
     sample_total_views = sum(all_views) if all_views else 0
     avg_views = round(sample_total_views / len(all_views)) if all_views else None
     analytics = compute_channel_analytics(videos, shorts)
-    niche_query = infer_channel_niche_query(channel_name, description, videos, shorts)
-    niche_benchmarks = _search_youtube_ytdlp_sync(niche_query, max_results=6) if niche_query else []
+    handle_slug = _extract_handle_slug(base_url)
+    brand_hint = f"{channel_name} {handle_slug}".strip()
+    niche_query = infer_channel_niche_query(brand_hint, description, videos, shorts)
+    niche_benchmarks = _collect_external_benchmarks(niche_query, channel_id, channel_name, base_url, videos + shorts)
 
     real_total_videos = totals.get("total_videos") or (len(videos) + len(shorts))
     real_total_views = totals.get("total_views") or sample_total_views

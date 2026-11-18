@@ -131,7 +131,7 @@ export const ChannelProfileSidebar: FC<{
         <div className={`grid grid-cols-2 gap-2 pt-1 border-t ${B_SEP}`}>
           {[
             ['Abone', liveStats?.subscribers_formatted || (isLiveStatsLoading ? '...' : '-')],
-            ['Havuz', liveStats?.channel_total_videos_formatted ? `${liveStats.channel_total_videos_formatted} / ${totalContent}` : totalContent],
+            ['Toplam / Aralık', liveStats?.channel_total_videos_formatted ? `${liveStats.channel_total_videos_formatted} / ${totalContent}` : totalContent],
           ].map(([k, v]) => (
             <div key={String(k)} className={`p-2 rounded-xl bg-[#F7F9FC] border ${B_BOX}`}>
               <span className="text-[10px] uppercase text-zinc-400 block">{k}</span>

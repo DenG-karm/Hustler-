@@ -1,18 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import {
-  getEventBridge,
-  type JobCancelledEvent,
-  type JobCompletedEvent,
-  type JobFailedEvent,
-  type JobProgressEvent,
-} from '../../lib/events'
 import { getIpcClient, pickMediaFile } from '../../lib/ipc'
 import { parseProblemDetails } from '../../lib/problemDetails'
 import type { ChannelItem, ChannelLiveStats, FlowState } from '../../store/flowTypes'
-import { resolveTemplateMode } from './ShortsProductionStudio'
 import {
   DEFAULT_VOICES,
-  buildRenderJobBody,
   buildTemplatePatchBody,
   defaultSlots,
   mapTpl,
@@ -23,6 +14,9 @@ import {
   type NlePresetBlueprint,
   type SfxPackItem,
 } from './channelTypes'
+import { resolveTemplateMode } from './ShortsProductionStudio'
+import { useChannelMediaPool } from './useChannelMediaPool'
+import { useTemplateRenderBridge } from './useTemplateRenderBridge'
 
 export function useChannelTemplates(
   activeChannel: ChannelItem | null,
@@ -36,11 +30,6 @@ export function useChannelTemplates(
   const [isAnalyzingTpl, setIsAnalyzingTpl] = useState(false)
   const [isRegeneratingSlot, setIsRegeneratingSlot] = useState(false)
   const [isSynthesizingVoice, setIsSynthesizingVoice] = useState(false)
-  const [isRenderingTpl, setIsRenderingTpl] = useState(false)
-  const [renderProfile, setRenderProfile] = useState<'DRAFT' | 'FINAL'>('FINAL')
-  const [activeRenderJobId, setActiveRenderJobId] = useState<string | null>(null)
-  const [renderProgress, setRenderProgress] = useState<number | null>(null)
-  const [renderStep, setRenderStep] = useState<string>('')
   const [voices, setVoices] = useState(DEFAULT_VOICES)
   const [nlePresets, setNlePresets] = useState<NlePresetBlueprint[]>([])
   const [sfxPack, setSfxPack] = useState<SfxPackItem[]>([])
@@ -93,79 +82,8 @@ export function useChannelTemplates(
 
   useEffect(() => () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current) }, [])
 
-  const updateActiveTemplateRef = useRef(updateActiveTemplate)
-  updateActiveTemplateRef.current = updateActiveTemplate
-  const addToastRef = useRef(addToast)
-  addToastRef.current = addToast
-  const activeRenderJobIdRef = useRef<string | null>(null)
-  activeRenderJobIdRef.current = activeRenderJobId
-  const isRenderingTplRef = useRef<boolean>(false)
-  isRenderingTplRef.current = isRenderingTpl
-  const selectedTemplateIdRef = useRef<string | null>(null)
-  selectedTemplateIdRef.current = selectedShortsTemplate?.id ?? null
-
-  useEffect(() => {
-    let active = true
-    let unlisten: (() => void) | undefined
-    const resetRenderState = () => {
-      activeRenderJobIdRef.current = null
-      isRenderingTplRef.current = false
-      setIsRenderingTpl(false)
-      setActiveRenderJobId(null)
-      setRenderProgress(null)
-      setRenderStep('')
-    }
-    const matchesActiveJob = (jobId: string, evt: unknown): boolean => {
-      if (activeRenderJobIdRef.current) return jobId === activeRenderJobIdRef.current
-      if (!isRenderingTplRef.current || !selectedTemplateIdRef.current) return false
-      const tplId = (evt as { template_id?: string }).template_id
-      if (tplId && tplId === selectedTemplateIdRef.current) {
-        if (jobId) {
-          activeRenderJobIdRef.current = jobId
-          setActiveRenderJobId(jobId)
-        }
-        return true
-      }
-      return false
-    }
-
-    void getEventBridge()
-      .onEvent((event) => {
-        if (!active) return
-        if (event.type === 'job_progress') {
-          const evt = event as JobProgressEvent
-          if (matchesActiveJob(evt.job_id, evt)) {
-            setRenderProgress(evt.progress)
-            if (evt.step) setRenderStep(evt.step)
-          }
-        } else if (event.type === 'job_completed') {
-          const evt = event as JobCompletedEvent
-          if (!matchesActiveJob(evt.job_id, evt)) return
-          if (evt.output_path) updateActiveTemplateRef.current({ renderedOutputPath: evt.output_path, renderedAt: Date.now() })
-          resetRenderState()
-        } else if (event.type === 'job_failed') {
-          const evt = event as JobFailedEvent
-          if (!matchesActiveJob(evt.job_id, evt)) return
-          const msg = typeof evt.error === 'string' ? evt.error : evt.error?.detail || 'FFmpeg render işlemi başarısız oldu.'
-          addToastRef.current({ title: 'Render Başarısız', message: msg, code: 'ERR_RENDER' })
-          resetRenderState()
-        } else if (event.type === 'job_cancelled') {
-          const evt = event as JobCancelledEvent
-          if (!matchesActiveJob(evt.job_id, evt)) return
-          addToastRef.current({ title: 'Render İptal Edildi', message: 'Dışa aktarma işlemi durduruldu.', code: 'JOB_CANCELLED' })
-          resetRenderState()
-        }
-      })
-      .then((fn) => {
-        if (active) unlisten = fn
-        else fn()
-      })
-
-    return () => {
-      active = false
-      unlisten?.()
-    }
-  }, [])
+  const renderBridge = useTemplateRenderBridge(activeChannel, selectedShortsTemplateRef, updateActiveTemplate, addToast)
+  const mediaPool = useChannelMediaPool(activeChannel, addToast)
 
   useEffect(() => {
     if (!activeChannel) return
@@ -354,57 +272,6 @@ export function useChannelTemplates(
     }
   }
 
-  const handleRenderTemplate = async () => {
-    const cur = selectedShortsTemplateRef.current
-    if (!activeChannel || !cur || isRenderingTpl) return
-    isRenderingTplRef.current = true
-    setIsRenderingTpl(true)
-    try {
-      const res = await tplApi('POST', activeChannel.id, `/${cur.id}/render-job`, buildRenderJobBody(cur, resolveTemplateMode(cur), renderProfile))
-      if (!res || res.status >= 400) {
-        const err = parseProblemDetails(res)
-        addToast({ title: 'Render Başarısız', message: err.message, code: err.code })
-        isRenderingTplRef.current = false
-        setIsRenderingTpl(false)
-        return
-      }
-      const b = (res.body ?? {}) as { job_id?: string; progress?: number; audio_path?: string; rendered_output_path?: string }
-      if (b.audio_path) updateActiveTemplate({ audioPath: b.audio_path })
-      if (b.job_id && isRenderingTplRef.current) {
-        activeRenderJobIdRef.current = b.job_id
-        setActiveRenderJobId(b.job_id)
-        setRenderProgress((prev) => (prev !== null ? prev : (b.progress ?? 5)))
-        setRenderStep((prev) => prev || 'Render başlatıldı')
-      } else if (b.rendered_output_path) {
-        updateActiveTemplate({ renderedOutputPath: b.rendered_output_path, renderedAt: Date.now() })
-        isRenderingTplRef.current = false
-        setIsRenderingTpl(false)
-      } else {
-        isRenderingTplRef.current = false
-        setIsRenderingTpl(false)
-      }
-    } catch (err: unknown) {
-      const parsed = parseProblemDetails(err)
-      addToast({ title: 'Render Başarısız', message: parsed.message, code: parsed.code })
-      activeRenderJobIdRef.current = null
-      isRenderingTplRef.current = false
-      setIsRenderingTpl(false)
-      setActiveRenderJobId(null)
-    }
-  }
-
-  const handleCancelTemplateRender = async () => {
-    const jobId = activeRenderJobIdRef.current || activeRenderJobId
-    if (!jobId) return
-    try { await getIpcClient().proxyRequest('POST', `/api/v1/jobs/${jobId}/cancel`) } catch { /* ignore */ }
-    activeRenderJobIdRef.current = null
-    isRenderingTplRef.current = false
-    setIsRenderingTpl(false)
-    setActiveRenderJobId(null)
-    setRenderProgress(null)
-    setRenderStep('')
-  }
-
   const handleCloneTemplateFromUrl = async (urlInput: string, onSuccessSwitchTab: () => void, customTitle?: string) => {
     const cleanUrl = urlInput.trim()
     if (!activeChannel || !cleanUrl || isCloningUrl) return
@@ -446,11 +313,8 @@ export function useChannelTemplates(
     isAnalyzingTpl,
     isRegeneratingSlot,
     isSynthesizingVoice,
-    isRenderingTpl,
-    renderProfile,
-    setRenderProfile,
-    renderProgress,
-    renderStep,
+    ...renderBridge,
+    ...mediaPool,
     voices,
     nlePresets,
     sfxPack,
@@ -473,8 +337,6 @@ export function useChannelTemplates(
     handleAnalyzeTemplate,
     handleRegenerateSlot,
     handleSynthesizeVoice,
-    handleRenderTemplate,
-    handleCancelTemplateRender,
     handleCloneTemplateFromUrl,
   }
 }

@@ -152,8 +152,10 @@ describe('K-709: Arayüz Güvenlik ve CSP Doğrulama Testleri', () => {
         'supervisor:cleanup_orphans',
         'plugin:clipboard|write_text',
         'plugin:dialog|open',
-        'flow_trigger_render',
-        'flow_get_job_status',
+        'proxy_request',
+        'pick_media_file',
+        'save_output_file',
+        'open_external_url',
         'diagnostics_export_bundle',
       ]
 

@@ -87,9 +87,11 @@ export const ChannelPrototypesTab: FC<ChannelPrototypesTabProps> = ({
       <form
         onSubmit={async (e: FormEvent) => {
           e.preventDefault()
-          if (query.trim() && !isChannelResearching) {
+          const trimmed = query.trim()
+          if (trimmed && !isChannelResearching) {
             setPrototypePage(1)
-            await onResearch(query.trim())
+            const qOut = prototypeFormatFilter === 'short' && !/#?shorts\b/i.test(trimmed) ? `${trimmed} #shorts` : trimmed
+            await onResearch(qOut)
           }
         }}
         className="flex items-center gap-2 max-w-sm w-full"

@@ -1,6 +1,7 @@
 import type { FC, RefObject } from 'react'
 import type { ChannelItem } from '../../store/flowTypes'
 import { AppIcon } from '../ui/AppIcon'
+import { ChannelMediaPoolCard } from './ChannelMediaPoolCard'
 import { AddShortsTemplateCard, ShortsTemplateCard } from './ChannelWorkspaceCards'
 import {
   BADGE_BASE,
@@ -16,6 +17,7 @@ import {
   TXT_MAIN,
   defaultSlots,
   themeToSubtitleStyle,
+  type ChannelMediaAsset,
   type ChannelShortsTemplate,
   type NlePresetBlueprint,
 } from './channelTypes'
@@ -40,6 +42,10 @@ interface ChannelTemplatesTabProps {
   isCloningUrl: boolean
   onCloneTemplateFromUrl: (url: string) => void
   nlePresets: NlePresetBlueprint[]
+  channelAssets?: ChannelMediaAsset[]
+  isPoolBusy?: boolean
+  onAddPoolAsset?: (kind: 'broll_video' | 'broll_image' | 'bgm') => void
+  onDeletePoolAsset?: (assetId: string) => void
 }
 
 export const ChannelTemplatesTab: FC<ChannelTemplatesTabProps> = ({
@@ -62,6 +68,10 @@ export const ChannelTemplatesTab: FC<ChannelTemplatesTabProps> = ({
   isCloningUrl,
   onCloneTemplateFromUrl,
   nlePresets,
+  channelAssets = [],
+  isPoolBusy = false,
+  onAddPoolAsset,
+  onDeletePoolAsset,
 }) => (
   <div className="space-y-4" data-testid="channel-templates-panel">
     <input
@@ -161,6 +171,15 @@ export const ChannelTemplatesTab: FC<ChannelTemplatesTabProps> = ({
           ))}
           <AddShortsTemplateCard onClick={onPickShortsTemplate} disabled={isPickingFile} />
         </div>
+
+        {onAddPoolAsset && onDeletePoolAsset && (
+          <ChannelMediaPoolCard
+            assets={channelAssets}
+            isBusy={isPoolBusy}
+            onAddAsset={onAddPoolAsset}
+            onDeleteAsset={onDeletePoolAsset}
+          />
+        )}
       </div>
     )}
 

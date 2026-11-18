@@ -144,6 +144,9 @@ def _generate_mathematical_storyboard(
             "motionEffect": str(prev.get("motionEffect") or ("zoom_in", "zoom_out", "pulse")[i % 3]),
             "keepTemplateAudio": bool(prev.get("keepTemplateAudio", True)),
             "fitMode": str(prev.get("fitMode") or "cover"),
+            "sfx": str(prev.get("sfx") or ("whoosh" if i > 0 and i % 2 == 1 else "none")),
+            "sfxVolume": float(str(prev.get("sfxVolume", 0.8))),
+            "mediaOffsetSec": float(str(prev.get("mediaOffsetSec", 0.0))),
             "prompt": prompt, "directive": directive, "subtitle": sent,
         })
         cues.append({"index": i + 1, "start_sec": start_t, "end_sec": end_safe, "text": sent})

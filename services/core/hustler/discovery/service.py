@@ -11,6 +11,7 @@ import asyncio
 import json
 import math
 import structlog
+from urllib.parse import quote_plus
 import yt_dlp
 
 from services.core.hustler.db import Database
@@ -57,61 +58,105 @@ def _resolve_yt_channel_name(entry: dict[str, object]) -> str:
     return "YouTube"
 
 
+def _extract_yt_channel_meta(entry: dict[str, object]) -> tuple[str, str, str, str]:
+    c_name = _resolve_yt_channel_name(entry)
+    c_id = str(entry.get("channel_id") or "").strip()
+    u_id = str(entry.get("uploader_id") or "").strip()
+    c_url = str(entry.get("channel_url") or entry.get("uploader_url") or "").strip()
+    return c_name, c_id, u_id, c_url
+
+
+def _entry_to_search_item(
+    entry: object, clean_topic: str, shorts_only: bool = False
+) -> dict[str, object] | None:
+    if not isinstance(entry, dict):
+        return None
+    vid = entry.get("id")
+    title = entry.get("title")
+    if not (isinstance(vid, str) and vid and isinstance(title, str) and title):
+        return None
+    raw_url = str(entry.get("url") or entry.get("webpage_url") or "").lower()
+    dur_raw = entry.get("duration")
+    dur_sec = int(dur_raw) if isinstance(dur_raw, (int, float)) else 0
+    if shorts_only and not ("/shorts/" in raw_url or 0 < dur_sec <= 65):
+        return None
+    vc_raw = entry.get("view_count")
+    views = int(vc_raw) if isinstance(vc_raw, (int, float)) else 0
+    dur_text, v_format = _format_duration_sec(dur_sec)
+    if shorts_only:
+        v_format = "short"
+    c_name, c_id, u_id, c_url = _extract_yt_channel_meta(entry)
+    url_prefix = "shorts/" if v_format == "short" else "watch?v="
+    return {
+        "video_id": vid, "id": vid, "title": title,
+        "hook": f"{c_name} • {dur_text} ({'Shorts 9:16' if v_format == 'short' else 'Video 16:9'})",
+        "score": _score_from_views(views), "topic": clean_topic,
+        "view_count": views, "duration": dur_sec, "duration_text": dur_text,
+        "format": v_format, "channel_name": c_name, "channel_id": c_id,
+        "uploader_id": u_id, "channel_url": c_url,
+        "url": f"https://www.youtube.com/{url_prefix}{vid}",
+    }
+
+
+def _collect_ytdlp_query(
+    query_url: str, topic_label: str, shorts_only: bool, playlist_limit: int | None = None
+) -> list[dict[str, object]]:
+    opts: dict[str, object] = {
+        "extract_flat": True, "quiet": True, "skip_download": True, "no_warnings": True, "socket_timeout": 8,
+    }
+    if playlist_limit is not None:
+        opts["playlist_items"] = f"1:{playlist_limit}"
+    items: list[dict[str, object]] = []
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(query_url, download=False) or {}
+            for entry in info.get("entries", []) or []:
+                parsed = _entry_to_search_item(entry, topic_label, shorts_only=shorts_only)
+                if parsed is not None:
+                    items.append(parsed)
+    except Exception as exc:
+        logger.warning("ytdlp_live_search_failed", topic=topic_label, query=query_url, error=str(exc))
+    return items
+
+
 def _search_youtube_ytdlp_sync(topic: str, max_results: int = 12) -> list[dict[str, object]]:
     """yt-dlp ytsearch kullanarak konuyla ilgili gerçek YouTube videolarını ve üstverilerini çeker."""
     clean_topic = topic.strip()
     if not clean_topic:
         return []
     limit = max(1, min(25, max_results))
-    opts = {
-        "extract_flat": True,
-        "quiet": True,
-        "skip_download": True,
-        "no_warnings": True,
-        "socket_timeout": 8,
-    }
-    items: list[dict[str, object]] = []
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"ytsearch{limit}:{clean_topic}", download=False) or {}
-            for entry in info.get("entries", []) or []:
-                if not isinstance(entry, dict):
-                    continue
-                vid = entry.get("id")
-                title = entry.get("title")
-                if not (isinstance(vid, str) and vid and isinstance(title, str) and title):
-                    continue
-                vc_raw = entry.get("view_count")
-                views = int(vc_raw) if isinstance(vc_raw, (int, float)) else 0
-                dur_raw = entry.get("duration")
-                dur_sec = int(dur_raw) if isinstance(dur_raw, (int, float)) else 0
-                dur_text, v_format = _format_duration_sec(dur_sec)
-                channel_name = _resolve_yt_channel_name(entry)
-                url_prefix = "shorts/" if v_format == "short" else "watch?v="
-                score = _score_from_views(views)
-                items.append({
-                    "video_id": vid,
-                    "id": vid,
-                    "title": title,
-                    "hook": f"{channel_name} • {dur_text} ({'Shorts 9:16' if v_format == 'short' else 'Video 16:9'})",
-                    "score": score,
-                    "topic": clean_topic,
-                    "view_count": views,
-                    "duration": dur_sec,
-                    "duration_text": dur_text,
-                    "format": v_format,
-                    "channel_name": channel_name,
-                    "url": f"https://www.youtube.com/{url_prefix}{vid}",
-                })
-    except Exception as exc:
-        logger.warning("ytdlp_live_search_failed", topic=clean_topic, error=str(exc))
+    items = _collect_ytdlp_query(f"ytsearch{limit}:{clean_topic}", clean_topic, shorts_only=False)
     items.sort(key=lambda x: int(str(x.get("view_count") or 0)), reverse=True)
     return items
 
 
+def _search_youtube_shorts_sync(topic: str, max_results: int = 14) -> list[dict[str, object]]:
+    """Yalnız dikey/kısa (<=65 sn veya /shorts/) harici YouTube Shorts referanslarını çeker."""
+    clean_topic = topic.strip()
+    if not clean_topic:
+        return []
+    limit = max(1, min(25, max_results))
+    candidates = _collect_ytdlp_query(f"ytsearch{limit * 2}:{clean_topic} #shorts", clean_topic, shorts_only=True)
+    if len(candidates) < limit:
+        filtered_url = f"https://www.youtube.com/results?search_query={quote_plus(clean_topic + ' shorts')}&sp=EgIYAQ%3D%3D"
+        candidates.extend(_collect_ytdlp_query(filtered_url, clean_topic, shorts_only=True, playlist_limit=limit * 2))
+    deduped: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
+    for item in sorted(candidates, key=lambda x: int(str(x.get("view_count") or 0)), reverse=True):
+        vid = str(item.get("video_id") or "")
+        if vid and vid not in seen_ids:
+            seen_ids.add(vid)
+            deduped.append(item)
+    return deduped[:limit]
+
+
 async def run_ytdlp_topic_discovery(db: Database, topic: str, max_results: int = 12) -> dict[str, object]:
     """Gerçek yt-dlp YouTube araması çalıştırır; yalnızca ağ/çıkarıcı tamamen başarısızsa fallback_discovery'ye geçer."""
-    live_items = await asyncio.to_thread(_search_youtube_ytdlp_sync, topic, max_results)
+    if "#shorts" in topic.lower():
+        clean_shorts = topic.replace("#shorts", "").replace("#Shorts", "").strip() or topic.strip()
+        live_items = await asyncio.to_thread(_search_youtube_shorts_sync, clean_shorts, max_results)
+    else:
+        live_items = await asyncio.to_thread(_search_youtube_ytdlp_sync, topic, max_results)
     if not live_items:
         return await fallback_discovery(db=db, topic=topic)
     max_sc = max((float(str(it.get("score") or 0.0)) for it in live_items), default=0.0)

@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-11-16T12:13:49.399599+00:00",
+  "timestamp": "2026-11-17T14:33:50.036799+00:00",
   "expected_version": "1.0.0",
   "all_passed": true,
   "checks": [
@@ -18,7 +18,7 @@
     {
       "name": "5 Kronometreli Koşu Raporu",
       "passed": true,
-      "details": "5/5 koşu başarılı, Medyan: 8361.58 ms (Bütçe: <= 900000 ms)",
+      "details": "5/5 koşu başarılı, Medyan: 7573.63 ms (Bütçe: <= 900000 ms)",
       "errors": []
     },
     {

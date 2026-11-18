@@ -38,18 +38,29 @@ export function generateDefaultAiSummary(name: string, description: string, url:
 }
 
 export function inferVideoDaysAgo(item: RealVideoItem): number | null {
+  const pub = (item.publish_date || '').trim()
+  const pm = pub.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (pm) {
+    const dt = new Date(Number(pm[1]), Number(pm[2]) - 1, Number(pm[3]))
+    if (!Number.isNaN(dt.getTime())) {
+      const now = new Date()
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+      return Math.max(1, Math.round((today.getTime() - dt.getTime()) / 86400000))
+    }
+  }
   if (typeof item.days_ago === 'number' && Number.isFinite(item.days_ago) && item.days_ago >= 0) {
     return item.days_ago
   }
   const text = (item.published_text || '').trim().toLowerCase()
   if (text) {
+    if (/(?<![\p{L}\p{N}_])(dün|yesterday)(?![\p{L}\p{N}_])/u.test(text)) return 1
     const match = text.match(/(\d+)/)
     const n = match ? Number(match[1]) : 1
-    if (/yıl|year/.test(text)) return n * 365
-    if (/ay|month/.test(text)) return n * 30
-    if (/hafta|hf|week/.test(text)) return n * 7
-    if (/gün|gn|day/.test(text)) return n
-    if (/saat|sa|hour|dk|dakika|min|sn|saniye|sec/.test(text)) return 1
+    if (/(?<![\p{L}\p{N}_])(yıl|years?|yrs?)(?![\p{L}\p{N}_])/u.test(text)) return n * 365
+    if (/(?<![\p{L}\p{N}_])(ay|months?|mos?)(?![\p{L}\p{N}_])/u.test(text)) return n * 30
+    if (/(?<![\p{L}\p{N}_])(hafta|hf\.?|weeks?|wks?)(?![\p{L}\p{N}_])/u.test(text)) return n * 7
+    if (/(?<![\p{L}\p{N}_])(gün|gn\.?|days?)(?![\p{L}\p{N}_])/u.test(text)) return n
+    if (/\bsa\.?\b|(?<![\p{L}\p{N}_])(saat|hours?|hrs?|dakika|dk\.?|minutes?|mins?|saniye|sn\.?|seconds?|secs?|yayında|streamed|az önce|just now)(?![\p{L}\p{N}_])/u.test(text)) return 1
   }
   if (item.time_period === 'month') return 15
   if (item.time_period === 'year') return 180
@@ -57,15 +68,33 @@ export function inferVideoDaysAgo(item: RealVideoItem): number | null {
   return null
 }
 
+export interface TimeRangePartition {
+  visible: RealVideoItem[]
+  undatedCount: number
+  outOfRangeCount: number
+}
+
+export function partitionVideosByTimeRange(
+  list: RealVideoItem[],
+  timeCategory: '1_month' | '1_year' | 'all'
+): TimeRangePartition {
+  if (!list.length) return { visible: [], undatedCount: 0, outOfRangeCount: 0 }
+  const dated = list.map((item) => ({ item, days: inferVideoDaysAgo(item) }))
+  const undatedCount = dated.filter((d) => d.days == null).length
+  if (timeCategory === 'all') {
+    return { visible: list, undatedCount, outOfRangeCount: 0 }
+  }
+  const maxDays = timeCategory === '1_month' ? 30 : 365
+  const visible = dated.filter((d) => d.days != null && d.days <= maxDays).map((d) => d.item)
+  const outOfRangeCount = dated.filter((d) => d.days != null && d.days > maxDays).length
+  return { visible, undatedCount, outOfRangeCount }
+}
+
 export function filterVideosByTimeRange(
   list: RealVideoItem[],
   timeCategory: '1_month' | '1_year' | 'all'
 ): RealVideoItem[] {
-  if (timeCategory === 'all' || !list.length) return list
-  const maxDays = timeCategory === '1_month' ? 30 : 365
-  const dated = list.map((item) => ({ item, days: inferVideoDaysAgo(item) }))
-  if (!dated.some((d) => d.days != null)) return list
-  return dated.filter((d) => d.days != null && d.days <= maxDays).map((d) => d.item)
+  return partitionVideosByTimeRange(list, timeCategory).visible
 }
 
 const EMPTY_LINE: LineChartData = { points: [], max_val: 0, min_val: 0, avg_val: 0, avg_val_formatted: '0', trend_direction: 'stable' }

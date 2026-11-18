@@ -1,40 +1,40 @@
 {
   "summary": {
     "runs_count": 5,
-    "median_ms": 8361.58,
-    "mean_ms": 8317.87,
-    "p95_ms": 8528.29,
-    "min_ms": 7844.64,
-    "max_ms": 8534.52,
+    "median_ms": 7573.63,
+    "mean_ms": 7578.2,
+    "p95_ms": 7752.28,
+    "min_ms": 7370.23,
+    "max_ms": 7778.59,
     "budget_ms": 900000.0,
     "passed": true,
-    "generated_at": "2026-11-16T11:56:28.253845+00:00"
+    "generated_at": "2026-11-17T14:33:49.553545+00:00"
   },
   "step_averages_ms": {
-    "discovery_ms": 3.23,
-    "script_and_claims_ms": 4.05,
-    "audio_and_timing_ms": 35.3,
-    "media_and_slots_ms": 6.82,
-    "preview_ms": 2379.11,
-    "final_render_and_qc_ms": 5888.7
+    "discovery_ms": 3.47,
+    "script_and_claims_ms": 4.01,
+    "audio_and_timing_ms": 76.17,
+    "media_and_slots_ms": 7.38,
+    "preview_ms": 2132.68,
+    "final_render_and_qc_ms": 5353.66
   },
   "runs": [
     {
       "run_index": 1,
       "topic": "Kuantum Hesaplama",
-      "total_ms": 8534.517,
+      "total_ms": 7521.507,
       "steps_ms": {
-        "discovery_ms": 12.126,
-        "script_and_claims_ms": 3.305,
-        "audio_and_timing_ms": 40.664,
-        "media_and_slots_ms": 8.604,
-        "preview_ms": 2440.136,
-        "final_render_and_qc_ms": 6028.983
+        "discovery_ms": 13.268,
+        "script_and_claims_ms": 3.255,
+        "audio_and_timing_ms": 37.796,
+        "media_and_slots_ms": 6.517,
+        "preview_ms": 2124.464,
+        "final_render_and_qc_ms": 5335.588
       },
       "details": {
         "idea_title": "Kuantum Hesaplama: Kimsenin Bilmediği 3 Kritik Gerçek",
         "script_id": "scr_timed_1",
-        "job_id": "d558f17ef7a04bad9f5f9896fabf36cb",
+        "job_id": "385d87aa9b624e4c95e68f955a092bf8",
         "scenes_count": 6,
         "duration_sec": 30.0,
         "total_frames": 900,
@@ -50,19 +50,19 @@
     {
       "run_index": 2,
       "topic": "Biyoteknoloji",
-      "total_ms": 8503.388,
+      "total_ms": 7573.626,
       "steps_ms": {
-        "discovery_ms": 1.605,
-        "script_and_claims_ms": 6.809,
-        "audio_and_timing_ms": 50.051,
-        "media_and_slots_ms": 7.899,
-        "preview_ms": 2377.509,
-        "final_render_and_qc_ms": 6058.628
+        "discovery_ms": 0.822,
+        "script_and_claims_ms": 3.261,
+        "audio_and_timing_ms": 33.193,
+        "media_and_slots_ms": 10.976,
+        "preview_ms": 2227.611,
+        "final_render_and_qc_ms": 5296.878
       },
       "details": {
         "idea_title": "Biyoteknoloji: Kimsenin Bilmediği 3 Kritik Gerçek",
         "script_id": "scr_timed_2",
-        "job_id": "6c381d3ec3f64f2e8c97e29cfd00ffb6",
+        "job_id": "5a81bc54f063498dab64650be749dbe5",
         "scenes_count": 6,
         "duration_sec": 30.0,
         "total_frames": 900,
@@ -78,19 +78,19 @@
     {
       "run_index": 3,
       "topic": "Siber Güvenlik",
-      "total_ms": 7844.643,
+      "total_ms": 7778.59,
       "steps_ms": {
-        "discovery_ms": 1.025,
+        "discovery_ms": 0.732,
         "script_and_claims_ms": 3.145,
-        "audio_and_timing_ms": 26.004,
-        "media_and_slots_ms": 4.78,
-        "preview_ms": 2343.157,
-        "final_render_and_qc_ms": 5465.983
+        "audio_and_timing_ms": 43.199,
+        "media_and_slots_ms": 8.197,
+        "preview_ms": 2248.933,
+        "final_render_and_qc_ms": 5473.644
       },
       "details": {
         "idea_title": "Siber Güvenlik: Kimsenin Bilmediği 3 Kritik Gerçek",
         "script_id": "scr_timed_3",
-        "job_id": "57230948e2014c2dbf58e09a3b9491a5",
+        "job_id": "d4442b199f3a45d28ce22272c059c1f4",
         "scenes_count": 6,
         "duration_sec": 30.0,
         "total_frames": 900,
@@ -106,19 +106,19 @@
     {
       "run_index": 4,
       "topic": "Algoritmik Finans",
-      "total_ms": 8345.238,
+      "total_ms": 7647.045,
       "steps_ms": {
-        "discovery_ms": 0.576,
-        "script_and_claims_ms": 2.608,
-        "audio_and_timing_ms": 30.285,
-        "media_and_slots_ms": 5.547,
-        "preview_ms": 2401.737,
-        "final_render_and_qc_ms": 5903.921
+        "discovery_ms": 1.235,
+        "script_and_claims_ms": 5.894,
+        "audio_and_timing_ms": 221.067,
+        "media_and_slots_ms": 5.383,
+        "preview_ms": 2074.404,
+        "final_render_and_qc_ms": 5338.188
       },
       "details": {
         "idea_title": "Algoritmik Finans: Kimsenin Bilmediği 3 Kritik Gerçek",
         "script_id": "scr_timed_4",
-        "job_id": "5a60216a7d394888a820cf1dcb93d452",
+        "job_id": "78f7de20b9f04a24be6a6f43938ec419",
         "scenes_count": 6,
         "duration_sec": 30.0,
         "total_frames": 900,
@@ -134,19 +134,19 @@
     {
       "run_index": 5,
       "topic": "Uzay Madenciliği",
-      "total_ms": 8361.582,
+      "total_ms": 7370.229,
       "steps_ms": {
-        "discovery_ms": 0.832,
-        "script_and_claims_ms": 4.377,
-        "audio_and_timing_ms": 29.485,
-        "media_and_slots_ms": 7.268,
-        "preview_ms": 2333.013,
-        "final_render_and_qc_ms": 5986.004
+        "discovery_ms": 1.305,
+        "script_and_claims_ms": 4.516,
+        "audio_and_timing_ms": 45.613,
+        "media_and_slots_ms": 5.846,
+        "preview_ms": 1987.971,
+        "final_render_and_qc_ms": 5323.984
       },
       "details": {
         "idea_title": "Uzay Madenciliği: Kimsenin Bilmediği 3 Kritik Gerçek",
         "script_id": "scr_timed_5",
-        "job_id": "577cf7f83ee74dfcbd4e2038917d9a26",
+        "job_id": "0432924adccb428fb4eaf002069a4588",
         "scenes_count": 6,
         "duration_sec": 30.0,
         "total_frames": 900,

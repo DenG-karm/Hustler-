@@ -167,17 +167,6 @@ export function uninstallNetworkSecurityTrap(): void {
 
 export const ALLOWED_IPC_COMMANDS: ReadonlySet<string> = new Set([
   'proxy_request',
-  'flow_discovery_run',
-  'flow_generate_script',
-  'flow_save_script',
-  'flow_generate_audio',
-  'flow_prepare_assets',
-  'flow_generate_preview',
-  'flow_trigger_render',
-  'flow_get_job_status',
-  'flow_cancel_job',
-  'flow_get_active_session',
-  'flow_save_active_session',
   'diagnostics_export_bundle',
   'pick_media_file',
   'save_output_file',

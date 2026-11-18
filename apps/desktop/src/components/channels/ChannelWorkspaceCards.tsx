@@ -2,7 +2,7 @@ import { useMemo, useRef, useState, type FC } from 'react'
 import { toSafeAssetUrl } from '../../lib/securityGuard'
 import type { RealVideoItem } from '../../store/flowTypes'
 import { AppIcon } from '../ui/AppIcon'
-import { formatCount } from './channelMetadata'
+import { formatCount, inferVideoDaysAgo } from './channelMetadata'
 import type { deriveGlobalViralPrototypes } from './globalPrototypes'
 import {
   BADGE_BASE,
@@ -50,8 +50,10 @@ export const VideoPerformanceTable: FC<{
   videos: RealVideoItem[]
   isLoading: boolean
   emptyMessage: string
+  undatedCount?: number
+  timeCategory?: '1_month' | '1_year' | 'all'
   onCloneAsTemplate?: (video: RealVideoItem) => void
-}> = ({ title, subtitle, countLabel, badgeText, badgeColor, videos, isLoading, emptyMessage, onCloneAsTemplate }) => {
+}> = ({ title, subtitle, countLabel, badgeText, badgeColor, videos, isLoading, emptyMessage, undatedCount, timeCategory, onCloneAsTemplate }) => {
   const [sort, setSort] = useState<'top' | 'recent' | 'outliers'>('top')
   const [q, setQ] = useState('')
   const [page, setPage] = useState(1)
@@ -62,7 +64,10 @@ export const VideoPerformanceTable: FC<{
     const s = q.trim().toLowerCase()
     const f = s ? videos.filter((v) => v.title.toLowerCase().includes(s)) : [...videos]
     const out = sort === 'outliers' ? f.filter((v) => (v.view_count ?? 0) >= avg) : f
-    return sort === 'recent' ? out : out.sort((a, b) => (b.view_count ?? 0) - (a.view_count ?? 0))
+    if (sort === 'recent') {
+      return [...out].sort((a, b) => (inferVideoDaysAgo(a) ?? Number.POSITIVE_INFINITY) - (inferVideoDaysAgo(b) ?? Number.POSITIVE_INFINITY))
+    }
+    return [...out].sort((a, b) => (b.view_count ?? 0) - (a.view_count ?? 0))
   }, [videos, q, sort, avg])
 
   const total = Math.max(1, Math.ceil(list.length / PAGE_SZ))
@@ -98,7 +103,11 @@ export const VideoPerformanceTable: FC<{
                     <td className="text-zinc-400 font-mono">{i + 1}</td>
                     <td><span className={`${BADGE_BASE} ${bCls}`}>{badgeText}</span></td>
                     <td className={`font-medium ${TXT_MAIN} max-w-xs truncate`}>{v.title}</td>
-                    <td className="text-zinc-500 text-[11px]">{v.published_text || (v.days_ago != null ? `${v.days_ago}g` : '-')}</td>
+                    <td className="text-zinc-500 text-[11px] whitespace-nowrap">
+                      {v.publish_date && v.published_text
+                        ? `${v.publish_date} (${v.published_text})`
+                        : v.publish_date || v.published_text || (v.days_ago != null ? `${v.days_ago}g` : '-')}
+                    </td>
                     <td className={`text-right font-bold font-mono ${TXT_MAIN}`}>{v.view_count != null ? formatCount(v.view_count) : '-'}</td>
                     <td className="text-right font-mono">{avg > 0 && v.view_count ? <span className="text-[10px] font-bold text-emerald-600">{(v.view_count / avg).toFixed(1)}x</span> : '-'}</td>
                     <td className="text-right">
@@ -126,6 +135,11 @@ export const VideoPerformanceTable: FC<{
           </div>
           <Pager page={Math.min(page, total)} total={total} count={list.length} onPrev={() => setPage((p) => Math.max(1, p - 1))} onNext={() => setPage((p) => Math.min(total, p + 1))} />
         </>
+      )}
+      {undatedCount != null && undatedCount > 0 && timeCategory && timeCategory !== 'all' && (
+        <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+          Tarihi doğrulanamayan {undatedCount} içerik bu aralık filtresi dışında tutuldu.
+        </p>
       )}
     </div>
   )
@@ -239,20 +253,28 @@ export const ProtoCard: FC<{
 export const TimeFilterBar: FC<{
   value: '1_month' | '1_year' | 'all'
   onChange: (val: '1_month' | '1_year' | 'all') => void
-}> = ({ value, onChange }) => (
-  <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-2xl ${BG_CARD} border ${B_BOX}`}>
-    <span className={`text-xs font-bold ${TXT_MAIN}`}>Zaman Aralığı</span>
-    <div className={`inline-flex items-center p-1 rounded-xl bg-[#F7F9FC] border ${B_BOX}`}>
-      {([['1_month', 'Son 1 Ay'], ['1_year', 'Son 1 Yıl'], ['all', 'Tümü']] as const).map(([id, label]) => (
-        <button
-          key={id}
-          type="button"
-          onClick={() => onChange(id)}
-          className={`px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer ${value === id ? `${BG_ACT} shadow-xs` : 'text-zinc-500'}`}
-        >
-          {label}
-        </button>
-      ))}
+}> = ({ value, onChange }) => {
+  const windowLabel = value === '1_month' ? 'Son 30 Gün' : value === '1_year' ? 'Son 365 Gün' : 'Tüm Çekilen Kayıtlar'
+  return (
+    <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-2xl ${BG_CARD} border ${B_BOX}`}>
+      <div className="flex items-center gap-2">
+        <span className={`text-xs font-bold ${TXT_MAIN}`}>Zaman Aralığı</span>
+        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[#EEF2F6] text-[#0A192F] border border-[#CBD5E1]">
+          {windowLabel}
+        </span>
+      </div>
+      <div className={`inline-flex items-center p-1 rounded-xl bg-[#F7F9FC] border ${B_BOX}`}>
+        {([['1_month', 'Son 1 Ay'], ['1_year', 'Son 1 Yıl'], ['all', 'Tümü']] as const).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => onChange(id)}
+            className={`px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer ${value === id ? `${BG_ACT} shadow-xs` : 'text-zinc-500'}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
     </div>
-  </div>
-)
+  )
+}

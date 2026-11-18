@@ -418,6 +418,65 @@ def test_infer_channel_niche_query_from_real_videos() -> None:
     q = infer_channel_niche_query("Bilim Kanalı", "Kuantum ve yapay zeka", videos, shorts)
     assert "kuantum" in q
     assert "yapay" in q or "zeka" in q
+    assert "bilim" not in q
+
+    q_brand = infer_channel_niche_query(
+        "Evrim Ağacı",
+        "Evrim Ağacı ile uzay ve astrofizik videoları",
+        [{"title": "Kara Deliklerin Evrimi ve Uzay Zaman", "view_count": 900000}],
+        [{"title": "Evrim Ağacı: Astrofizik Kısa Not", "view_count": 400000}],
+        channel_url="https://youtube.com/@evrimagaci",
+    )
+    assert "evrim" not in q_brand and "evrimagaci" not in q_brand
+
+
+def test_external_shorts_reference_filters_own_channel_and_long_videos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Görev 13.2: Harici Shorts arama motoru <=65s veya /shorts/ filtreler, _is_same_channel kendi kanalı eler."""
+    import yt_dlp
+    from services.core.hustler.discovery.service import _search_youtube_shorts_sync
+    from services.core.hustler.services.channel_stats import _collect_external_benchmarks
+
+    class _FakeYdl:
+        def __init__(self, _opts: object) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeYdl":
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+        def extract_info(self, _q: str, download: bool = False) -> dict[str, object]:
+            _ = download
+            return {
+                "entries": [
+                    {"id": "sh_own", "title": "Kendi Short", "duration": 38, "view_count": 90000, "channel": "Benim Kanalım", "channel_id": "UC_SELF"},
+                    {"id": "vid_long", "title": "Uzun Belgesel", "duration": 620, "view_count": 500000, "channel": "Rakip", "url": "https://www.youtube.com/watch?v=vid_long"},
+                    {"id": "sh_ext1", "title": "Harici Viral Short", "duration": 42, "view_count": 210000, "channel": "Global Bilim", "channel_id": "UC_OTHER"},
+                    {"id": "sh_ext2", "title": "Handle Çakışan Short", "duration": 50, "view_count": 150000, "channel": "@hedefhandle", "url": "https://www.youtube.com/shorts/sh_ext2"},
+                    {"id": "sh_ext3", "title": "URL Short", "duration": 0, "view_count": 120000, "channel": "Rakip İki", "url": "https://www.youtube.com/shorts/sh_ext3"},
+                ]
+            }
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", _FakeYdl)
+    raw_shorts = _search_youtube_shorts_sync("astrofizik", max_results=6)
+    ids = {str(it["video_id"]) for it in raw_shorts}
+    assert "vid_long" not in ids
+    assert {"sh_ext1", "sh_ext3"}.issubset(ids)
+    assert all(it["format"] == "short" and str(it["url"]).startswith("https://www.youtube.com/shorts/") for it in raw_shorts)
+
+    filtered = _collect_external_benchmarks(
+        "astrofizik",
+        channel_id="UC_SELF",
+        channel_name="Benim Kanalım",
+        base_url="https://youtube.com/@hedefhandle",
+        own_videos=[{"id": "sh_own"}],
+    )
+    filtered_ids = [str(it["video_id"]) for it in filtered]
+    assert "sh_own" not in filtered_ids
+    assert "sh_ext2" not in filtered_ids
+    assert "sh_ext1" in filtered_ids
+    assert "sh_ext3" in filtered_ids
 
 
 @pytest.mark.asyncio
@@ -1045,6 +1104,155 @@ async def test_studio_v2_bgm_dna_media_assets_and_sfx_pack(
     assert len(listed) == 1 and listed[0].id == asset.id and listed[0].tags == ["synth", "dark"]
     assert await channel_repo.delete_media_asset(chan.id, asset.id) is True
     assert await channel_repo.list_media_assets(chan.id) == []
+
+
+@pytest.mark.asyncio
+async def test_hafta11_dna_v2_and_assets_api(
+    temp_db: Database, channel_repo: ChannelRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Görev 11.1 & 11.2: DNA v2 kalıcılığı ve /assets CRUD güvenlik kalkanı."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = temp_db
+    app.state.channel_repo = channel_repo
+    app.include_router(channels_router, prefix="/api/v1")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    chan = await channel_repo.create("Kanal Havuz", "https://youtube.com/@pool", "Uzay ve bilim shorts")
+
+    sample_png = tmp_path / "src_card.png"
+    sample_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    sample_bgm = tmp_path / "bg_theme.wav"
+    sample_bgm.write_bytes(b"RIFF" + b"\x00" * 64)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # 1. DNA v2 + suggested subtitle_style + sfx cuts persisted on template creation
+        res_tpl = await client.post(
+            f"/api/v1/channels/{chan.id}/templates",
+            json={"title": "Referans Ritim", "base_video_path": "missing_ref.mp4", "duration_sec": 12.0},
+            headers=headers,
+        )
+        assert res_tpl.status_code == 201
+        ref_tpl = res_tpl.json()["template"]
+        assert ref_tpl["template_dna"]["cuts_count"] == len(ref_tpl["slots"])
+        assert ref_tpl["subtitle_style"]["words_per_cue"] in {1, 2, 3}
+        assert any(s.get("sfx") and s.get("sfx") != "none" for s in ref_tpl["slots"][1:])
+
+        # 2. Asset pool path traversal rejection + valid upload/list/delete
+        bad_res = await client.post(
+            f"/api/v1/channels/{chan.id}/assets",
+            json={"asset_kind": "broll_image", "file_path": "../evil.png"},
+            headers=headers,
+        )
+        assert bad_res.status_code == 400
+
+        res_img = await client.post(
+            f"/api/v1/channels/{chan.id}/assets",
+            json={"asset_kind": "broll_image", "file_path": str(sample_png), "label": "Uzay Kartı"},
+            headers=headers,
+        )
+        assert res_img.status_code == 201
+        img_asset_id = res_img.json()["asset"]["id"]
+
+        res_bgm = await client.post(
+            f"/api/v1/channels/{chan.id}/assets",
+            json={"asset_kind": "bgm", "file_path": str(sample_bgm), "label": "Lo-Fi Ritim"},
+            headers=headers,
+        )
+        assert res_bgm.status_code == 201
+        assert res_bgm.json()["asset"]["file_path"]
+
+        listed = (await client.get(f"/api/v1/channels/{chan.id}/assets", headers=headers)).json()["assets"]
+        assert len(listed) == 2
+
+        del_res = await client.delete(f"/api/v1/channels/{chan.id}/assets/{img_asset_id}", headers=headers)
+        assert del_res.status_code == 200
+
+
+def test_publish_date_extraction_enrichment_and_time_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Görev 14.1: YYYY-MM-DD gerçek yayın tarihi çıkarımı, birim sınırları ve fallback marka filtresi."""
+    from services.core.hustler.services import channel_stats as cs
+
+    # 1. infer_channel_niche_query fallback strips brand words even when titles lack valid tokens
+    q_desc = cs.infer_channel_niche_query(
+        "TechPulse",
+        "TechPulse astrofizik rehberi",
+        [{"title": "123"}],
+        [],
+        channel_url="https://youtube.com/@techpulse",
+    )
+    assert "techpulse" not in q_desc.lower()
+    assert "astrofizik" in q_desc.lower()
+
+    # 2. _parse_time_text_to_days word-boundary & special phrases
+    assert cs._parse_time_text_to_days("yayında") == 1
+    assert cs._parse_time_text_to_days("streamed") == 1
+    assert cs._parse_time_text_to_days("az önce") == 1
+    assert cs._parse_time_text_to_days("just now") == 1
+    assert cs._parse_time_text_to_days("dün") == 1
+    assert cs._parse_time_text_to_days("yesterday") == 1
+    assert cs._parse_time_text_to_days("3 ay önce") == 90
+    assert cs._parse_time_text_to_days("2 hf. önce") == 14
+    assert cs._parse_time_text_to_days("4 years ago") == 1460
+
+    # 3. Invalid IDs must never trigger HTTP requests
+    calls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, html: str) -> None:
+            self._html = html
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._html.encode("utf-8")
+
+    def _fake_urlopen(req: object, timeout: int = 4) -> _FakeResp:
+        _ = timeout
+        url = str(getattr(req, "full_url", ""))
+        calls.append(url)
+        if "VID_JSON01" in url:
+            return _FakeResp('{"publishDate":"2026-11-10"}')
+        if "VID_META02" in url:
+            return _FakeResp('<meta itemprop="uploadDate" content="2026-08-01">')
+        raise OSError("network offline")
+
+    import urllib.request
+    cs._PUBLISH_DATE_CACHE.clear()
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    assert cs._fetch_video_publish_date_sync("../evil", False) is None
+    assert cs._fetch_video_publish_date_sync("bad id", True) is None
+    assert calls == []
+
+    now_ts = 1794960000.0  # 2026-11-18T00:00:00Z
+    items: list[dict[str, object]] = [
+        {"id": "VID_JSON01", "type": "short", "publish_date": None, "published_text": None, "days_ago": None, "time_period": "all_time"},
+        {"id": "VID_META02", "type": "video", "publish_date": None, "published_text": None, "days_ago": None, "time_period": "all_time"},
+        {"id": "VID_OFFLINE", "type": "video", "publish_date": None, "published_text": None, "days_ago": None, "time_period": "all_time"},
+    ]
+    cs._enrich_missing_dates(items, now_ts, limit=30)
+
+    assert items[0]["publish_date"] == "2026-11-10"
+    assert items[0]["days_ago"] == 8
+    assert items[0]["time_period"] == "month"
+    assert items[1]["publish_date"] == "2026-08-01"
+    assert items[1]["time_period"] == "year"
+    assert items[2]["publish_date"] is None
+    assert items[2]["days_ago"] is None
+    assert cs._fetch_video_publish_date_sync("VID_JSON01", True) == "2026-11-10"
+    assert len(calls) == 3  # cache hit avoids repeat network request
+
 
 
 

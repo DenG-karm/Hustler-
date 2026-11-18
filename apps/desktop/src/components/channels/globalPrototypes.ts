@@ -88,8 +88,10 @@ export function deriveGlobalViralPrototypes(
   const seen = new Set<string>()
 
   const pool: [string, string, boolean, number, string, string, string, string, string, string | null | undefined][] = []
+  let hasExternalShorts = false
   for (const bm of liveStats.niche_benchmarks || []) {
     const isShort = bm.format ? bm.format === 'short' : (bm.duration ?? 45) <= 65
+    if (isShort) hasExternalShorts = true
     pool.push([
       bm.video_id || bm.id || `bm_${bm.title.slice(0, 12)}`,
       bm.title,
@@ -99,11 +101,14 @@ export function deriveGlobalViralPrototypes(
       bm.duration_text || fmtDuration(bm.duration, isShort),
       `${channelName}: ${bm.title}`,
       bm.hook || bm.title,
-      'Otomatik Niş',
+      'Dış Referans',
       bm.url,
     ])
   }
-  const own = [...(liveStats.shorts || []), ...(liveStats.videos || [])].sort((a, b) => (b.view_count ?? 0) - (a.view_count ?? 0))
+  const ownRaw = hasExternalShorts
+    ? [...(liveStats.videos || [])]
+    : [...(liveStats.shorts || []), ...(liveStats.videos || [])]
+  const own = ownRaw.sort((a, b) => (b.view_count ?? 0) - (a.view_count ?? 0))
   for (const v of own.slice(0, 8)) {
     const isShort = v.type === 'short'
     const cnt = v.view_count ?? 0

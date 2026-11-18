@@ -366,3 +366,133 @@
 - **Tester Ajanı Doğrulama Kriterleri:**
   - `tests/test_channels.py` (veya `tests/test_autopilot.py`) içinde: API anahtarsız otopilot çağrısının şablon ritmi + TTS + kalibreli kesimler + havuz/kart medyası ile tam dolu şablon döndürdüğünü doğrula.
   - Tüm 9 derleyici, güvenlik (`static_audit.py`), test (`cargo test`, `pytest`, `vitest`), ve `vite build` + `run_bench.py` (`Raw JS <= 500.0 KB`, `Gzip <= 150.0 KB`) kapılarının %100 yeşil olduğunu doğrula.
+
+---
+
+# HAFTA 12 (TEKNİK BORÇ TASFİYESİ, HİJYEN VE CANLI TEST HAZIRLIĞI)
+
+> **MİMARİ HEDEF:**
+> Paketli yan sürecin (`hustler-sidecar`) Hafta 9–11 kodlarıyla güncellenmesi, kullanılmayan eski `flow_*` IPC yüzeyi ile boş klasörlerin tasfiyesi, `channel_media.py` (`563` satır) monolitinin `< 350` satıra bölünmesi ve kullanıcı canlı uygulama testine geçmeden önce tüm host test/yayın kapılarının tazelenmesi. (**Not:** Bu aşama sonunda `git commit` yapılmayacaktır.)
+
+### GÖREV 12.1 — Sidecar Derleme Manifestosu (`build_sidecar.py`) & `.gitignore` Hijyeni
+- **Mimari Gerekçe:** `apps/desktop/src-tauri/binaries/hustler-sidecar*.exe` dosyaları `13.11.2026` tarihinden kaldığı için paketli modda Hafta 9–11 rotalarını (`/autopilot`, `/assets`, `/sfx-pack`, DNA v2) içermez; ayrıca çalışma zamanında üretilen `assets/sfx/` dosyaları `.gitignore` dışında kaldığı için `git status` çıktısını kirletmektedir.
+- **Coder Ajanı Direktifi:**
+  1. `.gitignore` (`#L47-L49` civarı): Çalışma zamanında `ensure_sfx_pack()` tarafından üretilen `.wav` dosyaları için `assets/sfx/` girdisini ekle.
+  2. `tools/build_sidecar.py` (`#L57-L67` `--hidden-import` listesi): Hafta 8–11 modüllerini ekle (`services.core.hustler.api.routes.channels`, `channel_schemas`, `channel_media`, `channel_storyboard`, `channel_render`, `channel_autopilot`, `services.core.hustler.storage.channels`, `services.core.hustler.services.channel_stats`, `channel_profile`, `channel_analytics`, `template_deconstructor`, `services.core.hustler.generators.timeline_compiler`, `subtitle_generator`, `sfx_synthesizer`, `ffmpeg_compiler`, `services.core.hustler.infrastructure.youtube_downloader`, `services.core.hustler.providers.transcript`).
+  3. Host üzerinde `uv run python tools/build_sidecar.py` komutunu çalıştırarak `hustler-sidecar-x86_64-pc-windows-msvc.exe` ve `hustler-sidecar.exe` dosyalarını güncel kodla yeniden üret.
+
+### GÖREV 12.2 — Ölü `flow_*` IPC Yüzeyi, Boş Klasörler ve `channel_media.py` Ayrıştırması
+- **Mimari Gerekçe:** Frontend tüm çağrıları `proxy_request` üzerinden yaptığı için Rust/TS tarafındaki 11 eski `flow_*` komutu hiçbir bileşenden çağrılmamaktadır (`0` tüketici). Ayrıca `channel_media.py` (`563` satır) tersine mühendislik ve video analizi sorumluluklarını rota dosyasında taşımaktadır.
+- **Coder Ajanı Direktifi:**
+  1. **Boş Klasörler:** `apps/desktop/src/components/flow` ve `apps/desktop/src/components/templates` boş dizinlerini kaldır.
+  2. **Kullanılmayan `flow_*` IPC Tasfiyesi:**
+     - `apps/desktop/src-tauri/src/lib.rs`: `#L169-L301` (`flow_discovery_run` .. `flow_save_active_session`) fonksiyonlarını ve `#L1071-L1081` altındaki `tauri::generate_handler!` kayıtlarını kaldır.
+     - `apps/desktop/src/lib/securityGuard.ts`: `#L170-L180` arasındaki `'flow_*'` girdilerini `ALLOWED_IPC_COMMANDS` kümesinden kaldır (`proxy_request`, `pick_media_file`, `save_output_file`, `copy_text_native`, `open_external_url`, `diagnostics_export_bundle`, `supervisor:*` ve `plugin:*` kalsın).
+     - `apps/desktop/src/test/security.test.ts` (`#L150-L158`): Silinen `'flow_trigger_render'` ve `'flow_get_job_status'` yerine aktif komutları (`'proxy_request'`, `'pick_media_file'`, `'save_output_file'`, `'open_external_url'`) doğrulayacak şekilde güncelle.
+  3. **`channel_media.py` Modülerleştirme (`563` -> `< 320` satır):**
+     - Saf medya analizi/DNA v2 fonksiyonlarını (`_resolve_video_file`, `_probe_media_meta`, `_detect_scene_cuts`, `_slot_sfx_for_cut`, `_extract_sample_frames`, `_analyze_frames_vision`, `deconstruct_template_video_v2`, `deconstruct_template_video`, `default_template_slots`, `build_template_cues`) yeni `services/core/hustler/services/template_deconstructor.py` modülüne taşı (tam `--strict` tipli, `C901 <= 10`).
+     - `channel_media.py` içinde `deconstruct_template_video`, `deconstruct_template_video_v2`, `default_template_slots`, `build_template_cues`, `_resolve_video_file` sembollerini geri uyumlu yeniden dışa aktar; `ARCHITECTURE_MAP.md` belgesine yeni modülü işle.
+     - *(Bilinçli kapsam dışı: `pipeline.py` rotaları mevcut API/cancel/smoke testleri tarafından doğrudan kullanıldığı için bu turda bozulmadan korunur.)*
+
+### GÖREV 12.3 — Host Kapıları, Canlı Sidecar Smoke ve Bayat Raporların Yenilenmesi
+- **Tester Ajanı Doğrulama Kriterleri (Commit Öncesi Tüm Kapılar Yeşil Olmalı):**
+  1. Rust: `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target-dir target/cargo-audit --lib` -> `PASS`.
+  2. Python kalite & test: `uv run ruff check services/ tools/ --select C901 --config "lint.mccabe.max-complexity = 10"` + `uv run mypy --strict services/core/hustler/` + `uv run pytest tests/test_channels.py tests/test_template_render.py tests/test_timeline_compiler.py tests/test_subtitle_generator.py tests/test_security_gate.py -v` (ve tam `uv run pytest`) -> `PASS`.
+  3. Frontend: `pnpm --filter desktop exec tsc -b && pnpm --filter desktop test -- --run && pnpm --filter desktop build` -> `PASS` (`Raw JS <= 500.0 KB`, `Gzip <= 150.0 KB`).
+  4. Güvenlik, Benchmark & Canlı Yayın Kapıları:
+     - `uv run python tools/security/static_audit.py` -> `4/4 PASS`
+     - `uv run python tools/bench/run_bench.py` -> `all_passed: true`
+     - `uv run python tools/release/live_sidecar_smoke.py` -> `PASS`
+     - `uv run python tools/release/timed_runs.py && uv run python tools/release/verify_v1_release.py` -> `timed_runs_report.json` ve `release_verification.json` güncel tarihe tazelenir (`[PASSED] YAYINA HAZIR`).
+  5. **Commit Yapma:** Kullanıcı `pnpm --filter desktop tauri dev` (veya yeni sidecar ile paketli uygulama) üzerinden canlı test yapıp eksik/düzeltme listesini bildirene kadar çalışma ağacını commit'lemeden temiz bırak.
+
+---
+
+# KALAN YOL HARİTASI ÖZETİ (HAFTA 13 → HAFTA 16)
+
+| Sıra | Hafta | Kapsam | Durum |
+| :--- | :--- | :--- | :--- |
+| **AŞAMA 1** | **HAFTA 13** | Otopilot Tam Tasfiyesi (Uzun + Shorts) & Dış Kanallardan Gerçek Shorts Referansı | **BUGÜN YÜRÜTÜLECEK (İLK DİREKTİF)** |
+| **AŞAMA 2** | **HAFTA 14** | Zaman Aralığı (`Son 1 Ay / Son 1 Yıl / Tümü`) Kökten Çözümü & Tam Metrik Senkronu | **BUGÜN YÜRÜTÜLECEK (HAFTA 13 SONRASI)** |
+| **AŞAMA 3** | **HAFTA 15** | Gerçek Katmanlı Şablon Sökme (MP4 -> Temiz İskelet + Whisper/Stem Ayrımı) | Detaylı giriş sonrası plan netleştirilecek |
+| **AŞAMA 4** | **HAFTA 16** | Üretim Stüdyosu (`Madde 4`) Tamir Paketi, Nihai E2E & Git Commit/Release | Kullanıcı stüdyo hata listesi sonrası |
+
+---
+
+# HAFTA 13 (AŞAMA 1): OTOPİLOT TASFİYESİ & BAŞKA KANALLARDAN GERÇEK SHORTS REFERANSLARI
+
+> **MİMARİ HEDEF:**
+> 1. Yanıltıcı/sahte kart üreten **Otopilot** özelliğini ve uzun video kartlarında çıkan Otopilot akışını sistemden tamamen kaldırmak (yalnız kullanışlı `ChannelMediaPoolCard` BGM/B-Roll havuz kütüphanesi korunur).
+> 2. `Prototip -> Shorts` sekmesinde hedef kanalın kendi Shorts'larını doldurmak yerine, kanal adını sorgudan dışlayıp `#shorts` filtreli arama ile **başka rakip kanallardan** gerçek viral Shorts referansları sunmak.
+
+### GÖREV 13.1 — Otopilot Özelliğinin Tam Tasfiyesi
+- **Coder Ajanı Direktifi:**
+  1. **Silinecek Dosyalar:** `services/core/hustler/api/routes/channel_autopilot.py` ve `apps/desktop/src/components/channels/ChannelAutopilotModal.tsx`.
+  2. **Backend & Rust & Build Temizliği:**
+     - `services/core/hustler/api/routes/channels.py`: `autopilot_router` importunu ve `router.include_router(autopilot_router)` satırını kaldır.
+     - `services/core/hustler/api/routes/channel_schemas.py`: `AutopilotRequest` sınıfını kaldır.
+     - `apps/desktop/src-tauri/src/lib.rs`: `resolve_route_timeout_secs` içinden `|| clean.ends_with("/autopilot")` koşulunu ve birim testindeki `/autopilot` satırını kaldır.
+     - `tools/build_sidecar.py`: `--hidden-import services.core.hustler.api.routes.channel_autopilot` satırını kaldır.
+  3. **Frontend & Hook Sadeleştirmesi:**
+     - `apps/desktop/src/components/channels/useChannelAutopilotPool.ts` dosyasını `useChannelMediaPool.ts` adıyla sadeleştir: sadece `channelAssets`, `isPoolBusy`, `handleAddPoolAsset`, `handleDeletePoolAsset` kalsın; `AutopilotRunParams`, `isAutopiloting`, `geminiConfigured`, `handleRunAutopilot` tamamen silinsin (eski `useChannelAutopilotPool.ts` dosyasını kaldır).
+     - `useChannelTemplates.ts`: `useChannelMediaPool` kullanacak şekilde güncelle.
+     - `ChannelWorkspaceCards.tsx` (`ProtoCard`): `onAutopilot` prop'unu ve yeşil `Otopilot Üret` düğmesini tamamen kaldır (hem video hem Shorts kartlarından).
+     - `ChannelPrototypesTab.tsx` ve `ChannelsScreen.tsx`: `onAutopilotProto`, `autopilotProto` state ve `<ChannelAutopilotModal ... />` kullanımını kaldır.
+  4. **Test & Harita Senkronu:**
+     - `tests/test_channels.py`: `test_hafta11_dna_v2_assets_api_and_autopilot_offline` testini `/autopilot` adımlarını temizleyerek DNA v2 + `/assets` havuzu testi olarak koru (`test_hafta11_dna_v2_and_assets_api`).
+     - `apps/desktop/src/test/result-player.test.tsx`: `ChannelAutopilotModal` import ve assertions bloklarını temizle; `ChannelMediaPoolCard` testini koru.
+     - `ARCHITECTURE_MAP.md`: Otopilot modül/bileşen kayıtlarını sil ve `useChannelMediaPool.ts` olarak güncelle.
+
+### GÖREV 13.2 — Başka Kanallardan Gerçek Referans Shorts Önerisi (`Prototip -> Shorts`)
+- **Coder Ajanı Direktifi:**
+  1. `services/core/hustler/services/channel_stats.py`:
+     - `infer_channel_niche_query`: corpus içine **`channel_name` ekleyen satırı sil** (`channel_name` ve `@handle` kelimelerini de stopword/exclude kümesine dahil et ki niş sorgusu hedef kanalın kendi adına kilitlenmesin; gerekirse `description` ve popüler video başlıklarından gerçek konu kelimelerini çıkarsın).
+     - `_is_same_channel(entry_channel, target_channel_name, entry_id, own_ids)` yardımcısıyla hedef kanalın kendi videolarını ele; `_extract_channel_sync` içinde yalnız genel arama değil `_search_youtube_shorts_sync` çağrısı ile harici kanal Shorts referanslarını da `niche_benchmarks` havuzuna ekle (kendi videoları hariç!).
+  2. `services/core/hustler/discovery/service.py`:
+     - `_search_youtube_shorts_sync(topic: str, max_results: int = 14)` fonksiyonunu yaz (`ytsearch{limit * 2}:{clean_topic} #shorts` / Shorts filtreli arama sonuçlarından `duration <= 65` veya `/shorts/` URL'li öğeleri `format="short"` ve `url="https://www.youtube.com/shorts/{id}"` olarak döndürsün; `C901 <= 10`, sıfır `Any`).
+  3. `apps/desktop/src/components/channels/globalPrototypes.ts` & `ChannelsScreen.tsx`:
+     - `deriveGlobalViralPrototypes` içinde dış benchmark Shorts öğeleri (`nicheShorts`) mevcutsa, **hedef kanalın kendi `liveStats.shorts` listesini sonuçlara karıştırma** (kendi Shorts fallback'i yalnız harici `nicheShorts` tamamen boşken — ör. çevrimdışı birim testlerinde — devreye girsin); dış benchmark öğelerini `'Dış Referans'` etiketiyle sun.
+     - `ChannelPrototypesTab.tsx` / `ChannelsScreen.tsx`: Kullanıcı `Prototip -> Shorts` sekmesinde üst arama kutusundan (`onResearch`) niş aradığında sorguya `#shorts` desteği ekle veya kısa formatları öncele (`channels.py` / `discovery.py` mevcut kontratı koruyarak).
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `tests/test_channels.py` & `tests/test_discovery_service.py`: `infer_channel_niche_query` çıktısının kanal adını içermediğini ve `_extract_channel_sync` dış `niche_benchmarks` içine yalnız rakip kanalların Shorts/Video öğelerini aldığını doğrulayan birim testleri ekle.
+  - `apps/desktop/src/test/channels-store.test.ts`: `liveStats.niche_benchmarks` içinde dış `short` referansları varken `deriveGlobalViralPrototypes`'ın kanalın kendi Shorts'larını yerine doldurmadığını doğrulayan test ekle.
+  - Tüm kapılar: `cargo test` + `ruff C901 <= 10` + `mypy --strict` + `pytest` + `tsc -b` + `vitest` + `vite build` (`<= 500 KB`) + `static_audit.py` + `uv run python tools/build_sidecar.py` -> `PASS` (**Commit YOK**).
+
+---
+
+# HAFTA 14 (AŞAMA 2): ZAMAN ARALIĞI (`SON 1 AY / SON 1 YIL / TÜMÜ`) KÖKTEN ÇÖZÜMÜ
+
+> **MİMARİ HEDEF (Görev 13 PASS Sonrası Yürütülecek • COMMIT YOK):**
+> YouTube `/videos` ve özellikle tarih vermeyen `/shorts` sekmeleri için gerçek takvim tarihi (`publish_date: YYYY-MM-DD` -> `days_ago`) çıkarımı yapmak; `Son 1 Ay` (`<= 30g`), `Son 1 Yıl` (`<= 365g`) ve `Tümü` filtrelerinin tarihi belirsiz eski videoları listeye sızdırmasını durdurmak; `Analiz`, `Tablolar` ve `Sol Panel` metriklerini seçili aralıkla %100 uyumlu kılmak.
+
+### GÖREV 14.1 — Gerçek Yayın Tarihi Çıkarımı (`YYYY-MM-DD` / HTML Meta + SQLite/Memory Önbellek) & Kapsam Genişletme
+- **Coder Ajanı Direktifi:**
+  1. `services/core/hustler/services/channel_stats.py`:
+     - `_extract_tab_entries`: `playlist_items` penceresini `"1:50"` yerine `"1:100"` yap (aktif kanallarda 1 yıllık aralığın kesilmesini önle). Ayrıca döndürülen her öğeye `"publish_date": str | None` (`YYYY-MM-DD`) alanını ekle.
+     - `_parse_time_text_to_days`: `"yayında"`, `"streamed"`, `"az önce"`, `"just now"`, `"dün"`, `"yesterday"` ile Türkçe/İngilizce birim sınırlarını (`saat/sa`, `dk`, `gün`, `hafta/hf`, `ay`, `yıl`) eksiksiz kapsa.
+     - `_fetch_video_publish_date_sync(video_id: str, is_short: bool)` ve paralel zenginleştirme (`_enrich_missing_dates(items, now_ts, limit=30)`): Yalnız `days_ago is None` olan (başta Shorts) öğeler için YouTube watch/shorts HTML'inden `"publishDate"\s*:\s*"(\d{4}-\d{2}-\d{2})"` veya `<meta itemprop="uploadDate" content="(\d{4}-\d{2}-\d{2})` tarihini çek, süreç-içi `_PUBLISH_DATE_CACHE: dict[str, str]` içinde sakla (`concurrent.futures.ThreadPoolExecutor(max_workers=6)`, `timeout=4s`), gerçek takvim farkından `days_ago` (`max(0, (today - dt).days)`) ve `_format_days_ago_text` hesapla. *(Not: Çevrimdışı/testte HTTP hata verirse sessizce `None` kalır, uydurma tarih atamaz!)*
+     - **Hafta 13 Ek Koruma (`infer_channel_niche_query` `#L69-L70`):** `if not words:` fallback dalında `description` içindeki `_brand_exclude_tokens` kelimelerini de temizle.
+  2. `apps/desktop/src/store/flowTypes.ts` (`RealVideoItem`): Opsiyonel `publish_date?: string | null` alanını ekle.
+
+### GÖREV 14.2 — Dürüst Zaman Aralığı Filtresi, Tablo Sıralaması ve Tutarlı Metrikler
+- **Coder Ajanı Direktifi:**
+  1. `apps/desktop/src/components/channels/channelMetadata.ts`:
+     - `inferVideoDaysAgo`: `item.publish_date` (`YYYY-MM-DD`) varsa öncelikle bugüne göre gerçek gün farkını hesapla; saat/dakika regex'inde `\bsa\.?\b` kelime sınırı kullan (`nisa` vb. yanlış eşleşmeyi önle).
+     - `filterVideosByTimeRange(list, timeCategory)`: **Hatalı `if (!dated.some((d) => d.days != null)) return list` dalını kaldır!** `timeCategory === '1_month'` ise yalnız `d.days != null && d.days <= 30`, `'1_year'` ise yalnız `d.days != null && d.days <= 365` öğelerini döndür. Ayrıca `partitionVideosByTimeRange(list, timeCategory)` yardımcısı ile `{ visible, undatedCount, outOfRangeCount }` bilgisini döndür.
+  2. `apps/desktop/src/components/channels/ChannelWorkspaceCards.tsx` (`VideoPerformanceTable` & `TimeFilterBar`):
+     - `VideoPerformanceTable`: `sort === 'recent'` seçildiğinde listeyi gerçekten `inferVideoDaysAgo(a) - inferVideoDaysAgo(b)` (yeniden eskiye; tarihsizler en sona) sırala. `Tarih` hücresinde varsa `v.publish_date` / `v.published_text` / `days_ago` değerini tutarlı göster. `undatedCount > 0` ise ve aralık `'all'` değilse tablonun altında tek satırlık net bilgi notu göster (`"Tarihi doğrulanamayan X içerik bu aralık filtresi dışında tutuldu."`).
+     - `TimeFilterBar`: Aktif aralığı özetleyen rozet ekle (`Son 30 Gün` / `Son 365 Gün` / `Tüm Çekilen Kayıtlar`) ve `filteredLong + filteredShort` eşleşen sayıyı göster.
+  3. `apps/desktop/src/components/channels/ChannelsScreen.tsx` & `ChannelProfileSidebar.tsx`:
+     - `Tablolar` boş mesajlarını `"Seçili zaman aralığında eşleşen video yok."` şeklinde netleştir.
+     - `ChannelProfileSidebar` üzerindeki kanal geneli metriği `"Toplam (Tüm Zamanlar) / Seçili Aralık"` biçiminde açıkça etiketle; `Analiz` sekmesindeki tüm KPI ve grafiklerin yalnızca filtrelenmiş dönemden üretildiğini koru.
+- **Tester Ajanı Doğrulama Kriterleri:**
+  - `tests/test_channels.py`: `_parse_time_text_to_days` kalıpları (`Yayında: 3 gün önce`, `Streamed 2 weeks ago`, `dün`), `publishDate`/`uploadDate` HTML meta ayrıştırması ve `days_ago` hesabını doğrulayan test ekle.
+  - `apps/desktop/src/test/channels-store.test.ts` & `result-player.test.tsx`: `filterVideosByTimeRange` içinde tüm öğeler tarihsiz (`days_ago: null, published_text: null`) olsa bile `'1_month'` ve `'1_year'` seçildiğinde `[]` döndüğünü (asla tüm listeyi sızdırmadığını!), `publish_date` ile doğru gün hesabı yapıldığını ve `VideoPerformanceTable` `'Son'` sıralamasının tarih sırasına göre dizdiğini doğrulayan testler ekle.
+  - Tüm kapılar: `cargo test` + `ruff C901 <= 10` + `mypy --strict` + `pytest` (sync & mevcut tüm geçerli suite) + `tsc -b` + `vitest` + `vite build` (`<= 500 KB`) + `static_audit.py` + `uv run python tools/build_sidecar.py` + `run_bench.py` -> `PASS` (**Commit YOK**).
+
+---
+
+# HAFTA 15–16 (AŞAMA 3–4 — DETAYLI GİRİŞ SONRASI PLANLANACAK)
+
+- **HAFTA 15 (Aşama 3 — Gerçek Katmanlı Şablon Sökme & Tam Kontrol):** Videoyu zemine yapıştırıp üstüne bant çekme ("üstüne basma") yerine MP4'ü katmanlara ayırma (`FFmpeg` kesim DNA'sı + temiz `broll` sahne iskeleti + opsiyonel Whisper kelime zamanlama / vokal-BGM ayrıştırma kararının netleştirilmesi).
+- **HAFTA 16 (Aşama 4 — Üretim Stüdyosu Tamir Paketi & Nihai Yayın):** Kullanıcının ileteceği Stüdyo hata/eksik listesinin kapatılması, tam E2E canlı masaüstü testi, NSIS/MSI paket doğrulaması ve final `git commit`.
