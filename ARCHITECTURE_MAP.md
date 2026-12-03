@@ -9,7 +9,7 @@
 - `services/core/hustler/storage/scripts.py`: `ScriptRepository(db)` — script CRUD & `channel_id` relational linking.
 - `services/core/hustler/services/channel_stats.py`: `fetch_channel_live_stats`, `infer_channel_niche_query` — live yt-dlp/HTML analytics & 30-min cache.
 - `services/core/hustler/services/channel_analytics.py`: `compute_channel_analytics` — rolling mean, trend slope, viral multipliers, view tier histogram.
-- `services/core/hustler/services/template_deconstructor.py`: Pure video DNA v2 analysis (`deconstruct_template_video`, `deconstruct_template_video_v2`, `_probe_media_meta`, `_detect_scene_cuts`, `_extract_sample_frames`, `_analyze_frames_vision`, `default_template_slots`, `build_template_cues`).
+- `services/core/hustler/services/template_deconstructor.py` & `template_vision_dna.py`: Pure video DNA v2 analysis (`deconstruct_template_video_v2`, `_probe_media_meta`, `_detect_scene_cuts`, `_extract_slot_reference_frame`, `analyze_frames_vision_v2`, `align_transcript_to_slots`, `build_template_cues`).
 - `services/core/hustler/generators/timeline_compiler.py`: `TimelineCompiler`, `SlotClip`, `AudioMixSpec` — multi-scene `broll`/`blueprint` FFmpeg AST compiler & `GraphValidator`.
 - `services/core/hustler/api/routes/channels.py`: Modular channel router coordinator (`/api/v1/channels`) aggregating `media_router`, `storyboard_router`, `render_router`.
   - `channel_schemas.py`: Request/response dataclasses, `to_channel_response`, `get_channel_repo`, voice constants, `MediaAssetCreateRequest`.
@@ -32,7 +32,7 @@
   - `ChannelsScreen.tsx`: Tek Stüdyo shell integrating channel sidebar, templates/prototypes tabs, and workspace cards.
   - `channelTypes.ts`, `useChannelTemplates.ts`, `useTemplateRenderBridge.ts`, `useChannelMediaPool.ts`: Modular template state hooks, asset pool & typed studio interfaces.
   - `ChannelProfileSidebar.tsx`, `ChannelWorkspaceCards.tsx`, `ChannelTemplatesTab.tsx`, `ChannelPrototypesTab.tsx`, `ChannelMediaPoolCard.tsx`, `DraggableChannelCard.tsx`.
-  - `studio/`: Modular `ShortsProductionStudio.tsx` split into `StudioHeader.tsx`, `StudioPreviewStage.tsx`, `StudioTimeline.tsx`, `StudioSceneInspector.tsx`, `StudioScriptTab.tsx`, `StudioStyleStatsTabs.tsx`, `studioShared.tsx`.
+  - `studio/`: Modular `ShortsProductionStudio.tsx` split into `StudioHeader.tsx`, `StudioPreviewStage.tsx`, `StudioTimeline.tsx`, `StudioSceneInspector.tsx`, `StudioScriptTab.tsx`, `StudioStyleStatsTabs.tsx`, `StudioStatsTab.tsx`, `StudioTemplateDnaCard.tsx`, `studioShared.tsx`.
 - `apps/desktop/src/components/assistant/HustlerAiWidget.tsx`: Multi-thread persistent AI chat panel with fullscreen expansion (`isExpanded`) and mouse drag resize.
 - `apps/desktop/src/components/channels/charts/`: `ChannelTrendChart.tsx`, `ChannelDistributionChart.tsx`.
 

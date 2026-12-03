@@ -17,6 +17,7 @@ export function useTemplateRenderBridge(
   selectedShortsTemplateRef: { current: ChannelShortsTemplate | null },
   updateActiveTemplate: (patch: Partial<ChannelShortsTemplate>) => void,
   addToast: FlowState['addToast'],
+  flushPendingSave?: () => Promise<void>,
 ) {
   const [isRenderingTpl, setIsRenderingTpl] = useState(false)
   const [renderProfile, setRenderProfile] = useState<'DRAFT' | 'FINAL'>('FINAL')
@@ -98,12 +99,19 @@ export function useTemplateRenderBridge(
   }, [])
 
   const handleRenderTemplate = async () => {
-    const cur = selectedShortsTemplateRef.current
-    if (!activeChannel || !cur || isRenderingTpl) return
+    const initial = selectedShortsTemplateRef.current
+    if (!activeChannel || !initial || isRenderingTpl) return
     isRenderingRef.current = true
     setIsRenderingTpl(true)
     try {
-      const res = await tplApi('POST', activeChannel.id, `/${cur.id}/render-job`, buildRenderJobBody(cur, resolveTemplateMode(cur), renderProfile))
+      if (flushPendingSave) await flushPendingSave()
+      const cur = selectedShortsTemplateRef.current || initial
+      const mode = resolveTemplateMode(cur)
+      const emptySlots = (cur.slots || []).filter((s) => !s.media_path).length
+      if (mode === 'broll' && emptySlots > 0) {
+        addToast({ title: 'Boş Sahne Uyarısı', message: `${emptySlots} sahnede henüz medya seçilmedi; bu alanlar siyah kare veya 422 kontrolüne takılabilir.`, code: 'EMPTY_SLOTS_NOTICE' })
+      }
+      const res = await tplApi('POST', activeChannel.id, `/${cur.id}/render-job`, buildRenderJobBody(cur, mode, renderProfile))
       if (!res || res.status >= 400) {
         const err = parseProblemDetails(res)
         addToast({ title: 'Render Başarısız', message: err.message, code: err.code })

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import asdict
 import json
 import re
 from typing import Optional
@@ -14,11 +15,14 @@ from services.core.hustler.api.routes.channel_media import (
 )
 from services.core.hustler.api.routes.channel_schemas import (
     _VALID_LAYOUTS,
+    SlotImageGenerateRequest,
     SlotRegenerateRequest,
     TemplateAnalyzeRequest,
     get_channel_repo,
 )
+from services.core.hustler.generators.timeline_compiler import clamp_crop_x
 from services.core.hustler.services.channel_profile import ChannelProfile
+from services.core.hustler.services.slot_image_generator import generate_slot_image_gemini
 
 logger = structlog.get_logger()
 router = APIRouter(dependencies=[Depends(verify_token)])
@@ -56,36 +60,105 @@ def _split_topic_hook(topic: str) -> tuple[str, str]:
     return topic.strip(), ""
 
 
-def _slot_subtitle_by_role(idx: int, main_topic: str, hook_hint: str, niche: str, style: str) -> str:
-    templates = (
-        f"{main_topic}{f' ({hook_hint})' if hook_hint else ''} dosyasında herkesin gözden kaçırdığı o ilk kritik gerçek.",
-        f"Çünkü {niche} dünyasında perde arkasında işleyen asıl mekanizma tahmin edilenden çok farklı.",
-        f"{main_topic} araştırmalarında ortaya çıkan bu somut göstergeler tüm ezberleri bozuyor.",
-        f"Eski yöntemleri takip edenler kaybederken, yeni {style} yaklaşımını çözenler hızla öne geçiyor.",
-        f"İşin sırrı, {main_topic} sürecini doğrudan yönlendiren bu temel dinamikte saklı.",
-        f"Çoğu kişinin gözden kaçırdığı bu beklenmedik kırılma, {main_topic} tablosunu baştan yazıyor.",
-        f"İşte {niche} analizinde tüm dengeleri değiştiren o zirve noktası ve kritik eşik.",
-        f"Doğru stratejiyi benimsediğinizde {main_topic} konusundaki tüm parçalar yerine oturuyor.",
-        f"{main_topic} dosyasının açılış karesine döndüğümüzde tablo kusursuzca netleşiyor.",
-        f"Peki sizce {main_topic} ve {niche} alanındaki bu gelişme nereye varacak? Yorumlarda tartışalım.",
-    )
-    return templates[idx % len(templates)]
+_SCRIPT_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+_SCRIPT_TAG_RE = re.compile(r"#[^\s#]+")
+_SCRIPT_PARENS_RE = re.compile(r"\([^)]*\)|\[[^\]]*\]|\{[^}]*\}")
+_SCRIPT_NOISE_RE = re.compile(r"[|•—–]+")
+
+_SHORT_TURKISH_BEATS: tuple[str, ...] = (
+    "Arka plandaki mekanizma bambaşka çalışıyor.",
+    "İlk bakışta kimse bunu fark etmiyor.",
+    "Yeni veriler tüm ezberleri bozuyor.",
+    "Eski yöntemler artık sonuç vermiyor.",
+    "Asıl kırılma tam bu noktada başlıyor.",
+    "Gizli detay bütün tabloyu değiştiriyor.",
+    "Farkı yaratan tek kritik adım budur.",
+    "Doğru strateji hızla öne geçiriyor.",
+    "Küçük işaretler büyük sonucu haber veriyor.",
+    "İstatistikler beklenmedik bir yön gösteriyor.",
+    "Buradaki zıtlık her şeyi özetliyor.",
+    "Dengeleri değiştiren eşik şimdi aşılıyor.",
+    "Doğru parçalar yerine tam oturuyor.",
+    "Açılış anı tüm hikayeyi bağlıyor.",
+)
+
+_LLM_ERROR_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("429", "quota", "rate", "resource_exhausted"), "Kota/429"),
+    (("401", "403", "api_key", "api key", "invalid key", "permission"), "API Anahtarı"),
+    (("timeout", "timed out", "deadline"), "Zaman Aşımı"),
+    (("connect", "network", "dns", "ssl", "unreachable"), "Bağlantı"),
+)
+
+
+def _clean_topic_for_script(topic: str) -> str:
+    """Konudan #hashtag, URL ve parantez gürültüsünü temizler (<=65 karakter)."""
+    raw = _SCRIPT_TAG_RE.sub(" ", _SCRIPT_URL_RE.sub(" ", topic))
+    cleaned = _SCRIPT_NOISE_RE.sub(" ", _SCRIPT_PARENS_RE.sub(" ", raw))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.;:-")
+    if not cleaned:
+        cleaned = re.sub(r"\s+", " ", _SCRIPT_NOISE_RE.sub(" ", raw).translate(str.maketrans("()[]{}", "      "))).strip(" ,.;:-")
+    if not cleaned:
+        return "Bu konu"
+    if len(cleaned) <= 65:
+        return cleaned
+    return (cleaned[:65].rsplit(" ", 1)[0] or cleaned[:65]).strip(" ,.;:-") or "Bu konu"
+
+
+def _trim_words_to_budget(sentence: str, budget: int) -> str:
+    words = sentence.split()
+    if len(words) <= budget:
+        return sentence
+    clipped = " ".join(words[: max(2, budget)]).rstrip(",;:")
+    return clipped if clipped.endswith((".", "!", "?")) else f"{clipped}."
+
+
+def _summarize_llm_error(exc: Exception) -> str:
+    detail = f"{type(exc).__name__} {exc}".lower()
+    for tokens, label in _LLM_ERROR_RULES:
+        if any(tok in detail for tok in tokens):
+            return label
+    return "Servis Hatası"
+
+
+def _slot_subtitle_by_role(
+    idx: int,
+    main_topic: str,
+    hook_hint: str,
+    niche: str,
+    style: str,
+    seg_dur: float = 3.0,
+    total_slots: int = 10,
+) -> str:
+    _ = hook_hint, niche, style
+    clean_topic = _clean_topic_for_script(main_topic)
+    if idx == 0:
+        hook_budget = max(4, int(round(seg_dur * 2.5)))
+        hook_head = _trim_words_to_budget(clean_topic, max(2, min(5, hook_budget - 3))).rstrip(".!?")
+        return _trim_words_to_budget(f"{hook_head} hakkında gizlenen kritik gerçek.", hook_budget)
+    if total_slots > 1 and idx == total_slots - 1:
+        cta_budget = max(3, int(round(seg_dur * 2.4)))
+        cta_head = _trim_words_to_budget(clean_topic, max(2, min(4, cta_budget - 4))).rstrip(".!?")
+        return _trim_words_to_budget(f"{cta_head} sence nereye gidiyor? Yorumda yaz.", cta_budget)
+    mid_budget = max(3, int(round(seg_dur * 2.2)))
+    beat = _SHORT_TURKISH_BEATS[(idx - 1) % len(_SHORT_TURKISH_BEATS)]
+    return _trim_words_to_budget(beat, mid_budget)
 
 
 def _build_slot_content(
     idx: int, role_label: str, base_directive: str, seg_dur: float,
-    main_topic: str, hook_hint: str, profile: ChannelProfile, instruction: str = "",
+    main_topic: str, hook_hint: str, profile: ChannelProfile, instruction: str = "", total_slots: int = 10,
 ) -> tuple[str, str, str]:
-    target_words = max(4, int(round(seg_dur * 2.4)))
+    clean_topic = _clean_topic_for_script(main_topic)
+    target_words = max(3, int(round(seg_dur * 2.2)))
     niche, style = profile.niche_label, profile.content_style
-    sub = _slot_subtitle_by_role(idx, main_topic, hook_hint, niche, style)
+    sub = _slot_subtitle_by_role(idx, clean_topic, hook_hint, niche, style, seg_dur=seg_dur, total_slots=total_slots)
     directive = f"{base_directive} | Süre: {seg_dur:.1f}s (~{target_words} kelime) | Niş: {niche} ({style})"
     if instruction.strip():
         directive = f"{directive} | Not: {instruction.strip()}"
         sub = f"{sub} ({instruction.strip()})"
     cam_spec, action_focus = SHOT_SPECS[idx % len(SHOT_SPECS)]
     prompt = (
-        f"{cam_spec}, {profile.visual_subject_en} illustrating {main_topic}, scene {idx + 1} ({role_label}): "
+        f"{cam_spec}, {profile.visual_subject_en} illustrating {clean_topic}, scene {idx + 1} ({role_label}): "
         f"{action_focus}, {niche} visual context, hyperdetailed 8k commercial photography, photorealistic "
         "--ar 9:16 --style raw --v 6.0 --no text, watermark, letters, typography, blurry, lowres"
     )
@@ -129,22 +202,28 @@ def _generate_mathematical_storyboard(
     cursor = 0.0
     for i in range(count):
         prev = base_list[i] if preserve else {}
+        prev_media = base_list[i] if i < len(base_list) else {}
         start_t, end_safe, full_label, base_directive = _resolve_slot_timing_and_label(i, count, dur, step, cursor, prev, preserve)
         cursor = end_safe
         seg_dur = max(0.5, round(end_safe - start_t, 1))
-        sent, directive, prompt = _build_slot_content(i, re.sub(r"^#\d+\s*", "", full_label).strip(), base_directive, seg_dur, main_topic, hook_hint, profile)
+        sent, directive, prompt = _build_slot_content(
+            i, re.sub(r"^#\d+\s*", "", full_label).strip(), base_directive, seg_dur, main_topic, hook_hint, profile, total_slots=count,
+        )
         parts.append(sent)
         slots.append({
-            "slot_id": str(prev.get("slot_id") or f"slot_{i + 1}"), "label": full_label,
-            "media_type": str(prev.get("media_type") or ("image" if i % 3 != 1 else "video")),
-            "media_path": str(prev.get("media_path") or ""), "media_type_b": str(prev.get("media_type_b") or "image"),
-            "media_path_b": str(prev.get("media_path_b") or ""), "start_sec": start_t, "end_sec": end_safe,
+            "slot_id": str(prev.get("slot_id") or prev_media.get("slot_id") or f"slot_{i + 1}"), "label": full_label,
+            "media_type": str(prev_media.get("media_type") or ("image" if i % 3 != 1 else "video")),
+            "media_path": str(prev_media.get("media_path") or ""), "media_type_b": str(prev_media.get("media_type_b") or "image"),
+            "media_path_b": str(prev_media.get("media_path_b") or ""),
+            "reference_frame": str(prev_media.get("reference_frame") or ""),
+            "start_sec": start_t, "end_sec": end_safe,
             "layout": str(prev.get("layout")) if prev.get("layout") in _VALID_LAYOUTS else "fullscreen",
             "transition": str(prev.get("transition") or ("zoom", "crossfade", "whip", "cut")[i % 4]),
             "motionEffect": str(prev.get("motionEffect") or ("zoom_in", "zoom_out", "pulse")[i % 3]),
             "keepTemplateAudio": bool(prev.get("keepTemplateAudio", True)),
             "fitMode": str(prev.get("fitMode") or "cover"),
-            "sfx": str(prev.get("sfx") or ("whoosh" if i > 0 and i % 2 == 1 else "none")),
+            "cropX": clamp_crop_x(prev_media.get("cropX", prev.get("cropX", 50))),
+            "sfx": "none",
             "sfxVolume": float(str(prev.get("sfxVolume", 0.8))),
             "mediaOffsetSec": float(str(prev.get("mediaOffsetSec", 0.0))),
             "prompt": prompt, "directive": directive, "subtitle": sent,
@@ -231,7 +310,8 @@ async def analyze_channel_template(channel_id: str, template_id: str, payload: T
                 ai_mode, ai_notice = "llm", "Yapay zeka kurgu motoru ile üretildi."
         except Exception as e:
             logger.warning("storyboard_llm_failed", error=str(e), channel_id=channel_id)
-            ai_mode, ai_notice = "llm_failed", "Yapay zeka servisi yanıt veremedi, taslak kurguya dönüldü."
+            ai_mode = "llm_failed"
+            ai_notice = f"Yapay zeka yanıt veremedi ({_summarize_llm_error(e)}), temiz taslak kurguya dönüldü."
 
     updated = await repo.update_template(channel_id, template_id, slots=slots, narration_script=narration, subtitle_cues=cues)
     return {
@@ -265,7 +345,9 @@ async def regenerate_template_slot(channel_id: str, template_id: str, payload: S
     role_clean = re.sub(r"^#\d+\s*", "", str(target_slot.get("label") or f"Sahne {idx + 1}")).strip()
     _, base_directive = STORY_BEATS[(idx + 3) % len(STORY_BEATS)]
 
-    sub, direc, prm = _build_slot_content(idx + 3, role_clean, base_directive, seg_dur, main_topic, hook_hint, profile, payload.instruction)
+    sub, direc, prm = _build_slot_content(
+        idx + 3, role_clean, base_directive, seg_dur, main_topic, hook_hint, profile, payload.instruction, total_slots=len(slots),
+    )
     ai_mode, ai_notice = "fallback", "Yapay zeka anahtarı bağlı değil, sahne taslak modunda yenilendi."
     llm = ch_routes._resolve_chat_llm(request)
     if llm is not None:
@@ -286,7 +368,8 @@ async def regenerate_template_slot(channel_id: str, template_id: str, payload: S
             ai_mode, ai_notice = "llm", "Sahne yapay zeka ile başarıyla yenilendi."
         except Exception as e:
             logger.warning("regenerate_slot_llm_failed", error=str(e), channel_id=channel_id, slot_idx=idx)
-            ai_mode, ai_notice = "llm_failed", "Yapay zeka servisi yanıt veremedi, taslak sahneye dönüldü."
+            ai_mode = "llm_failed"
+            ai_notice = f"Yapay zeka yanıt veremedi ({_summarize_llm_error(e)}), temiz taslak sahneye dönüldü."
 
     target_slot["subtitle"], target_slot["directive"], target_slot["prompt"] = sub, direc, prm
     slots[idx] = target_slot
@@ -294,3 +377,54 @@ async def regenerate_template_slot(channel_id: str, template_id: str, payload: S
     narration = " ".join(str(s.get("subtitle") or "") for s in slots if str(s.get("subtitle") or "").strip())
     updated = await repo.update_template(channel_id, template_id, slots=slots, narration_script=narration, subtitle_cues=cues)
     return {"template": (updated or tpl).to_dict(), "slot_index": idx, "slot": target_slot, "ai_mode": ai_mode, "ai_notice": ai_notice}
+
+
+@router.post("/channels/{channel_id}/templates/{template_id}/generate-slot-image")
+async def generate_template_slot_image(
+    channel_id: str, template_id: str, payload: SlotImageGenerateRequest, request: Request
+) -> dict[str, object]:
+    """Sahne AI promptundan tek tıkla 9:16 görsel üretip slota ve havuza bağlar."""
+    import services.core.hustler.api.routes.channels as ch_routes
+
+    repo = get_channel_repo(request)
+    channel = await repo.get_by_id(channel_id)
+    tpl = await ch_routes._ensure_template(repo, channel_id, template_id, title="Serbest Kurgu")
+    if channel is None or tpl is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kanal veya şablon bulunamadı")
+    slots = [dict(s) for s in tpl.slots]
+    if not slots or payload.slot_index < 0 or payload.slot_index >= len(slots):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Geçersiz sahne indeksi")
+
+    idx = payload.slot_index
+    target_slot = slots[idx]
+    slot_id = str(target_slot.get("slot_id") or f"slot_{idx + 1}")
+    prompt_text = (payload.prompt.strip() or str(target_slot.get("prompt") or target_slot.get("subtitle") or tpl.title)).strip()
+    try:
+        rel_path, used_model = await generate_slot_image_gemini(channel_id, slot_id, prompt_text)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+    if payload.zone == "b":
+        target_slot["media_path_b"], target_slot["media_type_b"] = rel_path, "image"
+    else:
+        target_slot["media_path"], target_slot["media_type"] = rel_path, "image"
+    if payload.prompt.strip():
+        target_slot["prompt"] = payload.prompt.strip()
+    slots[idx] = target_slot
+    updated = await repo.update_template(channel_id, template_id, slots=slots)
+
+    asset_dict: Optional[dict[str, object]] = None
+    if payload.save_to_pool:
+        lbl = f"AI {str(target_slot.get('label') or slot_id)}".strip()[:80]
+        asset = await repo.add_media_asset(
+            channel_id=channel_id, asset_kind="broll_image", label=lbl,
+            file_path=rel_path, tags=["ai", "9:16"], duration_sec=0.0, has_audio=False,
+        )
+        asset_dict = asdict(asset)
+    return {
+        "template": (updated or tpl).to_dict(),
+        "slot_index": idx,
+        "image_path": rel_path,
+        "asset": asset_dict,
+        "model": used_model,
+    }

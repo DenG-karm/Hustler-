@@ -147,15 +147,16 @@ describe('Görev 5.1: Tek Stüdyo (ShortsProductionStudio) Uçtan Uca (E2E) Test
     expect(screen.queryByTestId('flow-container')).toBeNull()
 
     fireEvent.click(screen.getByTestId('channel-card-ch_e2e'))
-    await waitFor(() => expect(screen.getByText('Şablonlar')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('Üretim Stüdyosu')).toBeInTheDocument())
 
-    fireEvent.click(screen.getByText('Şablonlar'))
+    fireEvent.click(screen.getByText('Üretim Stüdyosu'))
     await waitFor(() => expect(screen.getByText('Antik Mısır Shorts Şablonu')).toBeInTheDocument())
     fireEvent.click(screen.getByText('Antik Mısır Shorts Şablonu'))
 
     await waitFor(() => expect(screen.getByTestId('shorts-production-studio')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('stitch-tool-script'))
 
-    fireEvent.click(screen.getByText('AI Kurgu, Prompt & Altyazı Oluştur'))
+    fireEvent.click(screen.getByText('AI Kurgu Üret'))
     await waitFor(() => {
       expect(proxyRequestMock).toHaveBeenCalledWith(
         'POST',

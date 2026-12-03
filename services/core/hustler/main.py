@@ -34,6 +34,7 @@ from services.core.hustler.api.routes.pipeline import (
 from services.core.hustler.api.routes.diagnostics import router as diagnostics_router
 from services.core.hustler.api.routes.channels import router as channels_router
 from services.core.hustler.storage.cache import YouTubeCache
+from services.core.hustler.storage.channel_automations import ChannelAutomationRepository
 from services.core.hustler.storage.channels import ChannelRepository
 from services.core.hustler.storage.jobs import JobRepository
 from services.core.hustler.storage.scripts import ScriptRepository
@@ -157,6 +158,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     channel_repo = ChannelRepository(db)
     await channel_repo.init_table()
+    automation_repo = ChannelAutomationRepository(db)
+    await automation_repo.init_table()
 
     app.state.db = db
     app.state.cache = cache
@@ -164,23 +167,34 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.script_repo = script_repo
     app.state.session_repo = session_repo
     app.state.channel_repo = channel_repo
+    app.state.automation_repo = automation_repo
     _init_llm_port(app)
 
+    from services.core.hustler.services.channel_automation import automation_loop
+    from services.core.hustler.services.channel_sync import channel_sync_loop
     from services.core.hustler.tasks.scheduler import maintenance_loop
     maint_task = asyncio.create_task(
         maintenance_loop(db=db, cache_ttl_sec=3600, interval_sec=1800)
     )
     app.state.maintenance_task = maint_task
+    auto_task: asyncio.Task[None] | None = None
+    sync_task: asyncio.Task[None] | None = None
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        auto_task = asyncio.create_task(automation_loop(app, tick_sec=60))
+        sync_task = asyncio.create_task(channel_sync_loop(app, tick_sec=180, channel_interval_sec=1200))
+    app.state.automation_task = auto_task
+    app.state.channel_sync_task = sync_task
 
     log.info("sidecar_started")  # token ve port burada bilinçli olarak yok
     yield
     # Kapanışta arka plan bakım görevini ve çalışan işleri iptal et
-    if maint_task and not maint_task.done():
-        maint_task.cancel()
-        try:
-            await maint_task
-        except asyncio.CancelledError:
-            pass
+    for bg_task in (maint_task, auto_task, sync_task):
+        if bg_task and not bg_task.done():
+            bg_task.cancel()
+            try:
+                await bg_task
+            except asyncio.CancelledError:
+                pass
 
     running_jobs = getattr(app.state, "running_jobs", {})
     if isinstance(running_jobs, dict):

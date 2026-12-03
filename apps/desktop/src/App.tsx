@@ -2,7 +2,6 @@ import { useState, useEffect } from 'react'
 import { ErrorModal } from './components/ui/ErrorModal'
 import { ToastContainer } from './components/ui/ToastContainer'
 import { StatusBar } from './components/ui/StatusBar/StatusBar'
-import { ColdStartSplash } from './components/ui/ColdStartSplash'
 import { HustlerAiWidget } from './components/assistant/HustlerAiWidget'
 import { ChannelsScreen } from './components/channels/ChannelsScreen'
 import { AppIcon } from './components/ui/AppIcon'
@@ -18,6 +17,8 @@ interface SystemConfigStatus {
   groq_masked: string
   elevenlabs_configured: boolean
   elevenlabs_masked: string
+  pexels_configured?: boolean
+  pexels_masked?: string
   ffmpeg_ready: boolean
   ffprobe_ready: boolean
   ytdlp_ready: boolean
@@ -25,11 +26,12 @@ interface SystemConfigStatus {
 }
 
 export function App() {
-  const [isAiOpen, setIsAiOpen] = useState(true)
+  const [isAiOpen, setIsAiOpen] = useState(false)
   const [sysConfig, setSysConfig] = useState<SystemConfigStatus | null>(null)
   const [geminiKey, setGeminiKey] = useState('')
   const [groqKey, setGroqKey] = useState('')
   const [elevenKey, setElevenKey] = useState('')
+  const [pexelsKey, setPexelsKey] = useState('')
   const [isSavingConfig, setIsSavingConfig] = useState(false)
   const [configSavedMsg, setConfigSavedMsg] = useState('')
 
@@ -46,8 +48,13 @@ export function App() {
 
   useEffect(() => {
     const handleToggleAi = () => setIsAiOpen((prev) => !prev)
+    const handleCloseAi = () => setIsAiOpen(false)
     window.addEventListener('hustler:toggle-ai', handleToggleAi)
-    return () => window.removeEventListener('hustler:toggle-ai', handleToggleAi)
+    window.addEventListener('hustler:close-ai', handleCloseAi)
+    return () => {
+      window.removeEventListener('hustler:toggle-ai', handleToggleAi)
+      window.removeEventListener('hustler:close-ai', handleCloseAi)
+    }
   }, [])
 
   useEffect(() => {
@@ -71,32 +78,16 @@ export function App() {
     if (activeTab === 'pipeline') setActiveView('channels')
   }, [activeTab, setActiveView])
 
-  useEffect(() => {
-    void getIpcClient()
-      .proxyRequest?.('GET', '/api/v1/channels/system-config')
-      ?.then((res) => {
-        if (res?.body) {
-          const cfg = res.body as unknown as SystemConfigStatus
-          if (cfg.data_dir) setRuntimeDataDir(cfg.data_dir)
-          setSysConfig(cfg)
-        }
-      })
-      ?.catch(() => {})
-  }, [])
+  const applyCfg = (body: unknown) => {
+    if (!body) return
+    const cfg = body as SystemConfigStatus
+    if (cfg.data_dir) setRuntimeDataDir(cfg.data_dir)
+    setSysConfig(cfg)
+  }
 
   useEffect(() => {
-    if (activeTab !== 'settings') return
-    setConfigSavedMsg('')
-    void getIpcClient()
-      .proxyRequest?.('GET', '/api/v1/channels/system-config')
-      ?.then((res) => {
-        if (res?.body) {
-          const cfg = res.body as unknown as SystemConfigStatus
-          if (cfg.data_dir) setRuntimeDataDir(cfg.data_dir)
-          setSysConfig(cfg)
-        }
-      })
-      ?.catch(() => {})
+    if (activeTab === 'settings') setConfigSavedMsg('')
+    void getIpcClient().proxyRequest?.('GET', '/api/v1/channels/system-config')?.then((res) => applyCfg(res?.body))?.catch(() => {})
   }, [activeTab])
 
   const handleSaveSystemConfig = async () => {
@@ -108,15 +99,13 @@ export function App() {
         gemini_api_key: geminiKey.trim() || undefined,
         groq_api_key: groqKey.trim() || undefined,
         elevenlabs_api_key: elevenKey.trim() || undefined,
+        pexels_api_key: pexelsKey.trim() || undefined,
       })
-      if (res?.body) {
-        const cfg = res.body as unknown as SystemConfigStatus
-        if (cfg.data_dir) setRuntimeDataDir(cfg.data_dir)
-        setSysConfig(cfg)
-      }
+      applyCfg(res?.body)
       setGeminiKey('')
       setGroqKey('')
       setElevenKey('')
+      setPexelsKey('')
       setConfigSavedMsg('Ayarlar kaydedildi ve motor örnekleri güncellendi.')
     } catch {
       setConfigSavedMsg('Ayarlar kaydedilirken bağlantı hatası oluştu.')
@@ -126,35 +115,27 @@ export function App() {
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#F7F9FC] text-[#07090E]" data-testid="app-root">
+    <div className="app-root" data-testid="app-root">
       <main className="flex-1 flex flex-col h-full overflow-hidden">
-        <header className="h-16 flex items-center justify-between px-6 bg-white border-b border-[#E2E8F0] shrink-0 relative select-none">
+        <header className="app-hdr">
           <div className="flex items-center gap-3 text-xs">
-            <button type="button" onClick={goHome} className="flex items-center gap-1.5 text-xs cursor-pointer bg-transparent border-0 p-0">
+            <button type="button" onClick={goHome} className="app-crumb">
               <span className="text-[#64748B]">Workspace</span>
               <span className="text-[#CBD5E1]">/</span>
               <span className="font-semibold text-[#07090E]">Main</span>
             </button>
           </div>
 
-          <div className="absolute left-1/2 -translate-x-1/2 flex items-center justify-center">
-            <button type="button" onClick={goHome} className="text-[22px] font-semibold tracking-tight text-[#07090E] cursor-pointer bg-transparent border-0 p-0">
-              Hustler
-            </button>
+          <div className="app-brand-w">
+            <button type="button" onClick={goHome} className="app-brand">Hustler</button>
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
             <div
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono border ${
-                connectionState === 'connected'
-                  ? 'bg-emerald-500/10 text-emerald-700 border-emerald-500/20'
-                  : connectionState === 'reconnecting'
-                  ? 'bg-warning/15 text-warning border-warning/30 animate-pulse'
-                  : 'bg-[#EEF2F6] text-[#64748B] border-[#CBD5E1]'
-              }`}
+              className={`app-conn ${connectionState === 'connected' ? 'app-c-ok' : connectionState === 'reconnecting' ? 'app-c-wr animate-pulse' : 'app-c-no'}`}
               data-testid="connection-status-indicator"
             >
-              <span className={`w-1.5 h-1.5 rounded-full ${connectionState === 'connected' ? 'bg-emerald-500' : connectionState === 'reconnecting' ? 'bg-warning' : 'bg-[#64748B]'}`} />
+              <span className={`app-dot ${connectionState === 'connected' ? 'bg-emerald-500' : connectionState === 'reconnecting' ? 'bg-warning' : 'bg-[#64748B]'}`} />
               <span>
                 {connectionState === 'connected' ? 'Event Stream Bağlı' : connectionState === 'reconnecting' ? `Yeniden Bağlanılıyor (${reconnectAttempt})` : 'Bağlantı Bekleniyor'}
               </span>
@@ -163,7 +144,7 @@ export function App() {
             <button
               type="button"
               onClick={goHome}
-              className="p-1.5 rounded-lg border border-[#E2E8F0] text-[#334155] hover:bg-[#F1F5F9] cursor-pointer flex items-center gap-1.5 bg-white"
+              className="app-nav-btn"
               title="Ana Sayfaya Dön"
               aria-label="Ana Sayfaya Dön"
               data-testid="home-nav-btn"
@@ -175,9 +156,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setIsAiOpen(!isAiOpen)}
-              className={`p-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
-                isAiOpen ? 'bg-[#EEF2F6] text-[#0A192F] border-[#CBD5E1]' : 'text-[#64748B] border-[#E2E8F0] bg-white hover:bg-[#F1F5F9]'
-              }`}
+              className={`app-nav-btn ${isAiOpen ? 'app-nav-on' : ''}`}
               title="Hustler AI Asistanı"
               aria-label="Hustler AI Asistanı"
             >
@@ -188,7 +167,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setActiveView('settings')}
-              className="p-1.5 text-[#64748B] hover:text-[#07090E] rounded-lg hover:bg-[#F1F5F9] cursor-pointer text-sm leading-none flex items-center justify-center"
+              className="ai-ibtn"
               title="Ayarlar"
               aria-label="Ayarlar"
             >
@@ -204,18 +183,18 @@ export function App() {
             ) : (
               <div className="flex-1 overflow-y-auto p-6">
                 <div className="max-w-4xl mx-auto space-y-6">
-                  <div className="p-5 rounded-xl border border-[#E2E8F0] bg-white flex items-center justify-between">
+                  <div className="app-sec flex items-center justify-between">
                     <div>
                       <h2 className="text-sm font-bold text-[#07090E]">Ayarlar ve Sistem Sağlık Merkezi</h2>
                       <p className="text-[11px] text-[#64748B] font-mono mt-1">ZERO-NETWORK • JobObject • SHA-256 Önbellek • AI & Medya Motorları</p>
                     </div>
-                    <button type="button" onClick={goHome} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0A192F] hover:bg-[#0F2544] text-white cursor-pointer">
+                    <button type="button" onClick={goHome} className="st-btn-pri">
                       Kanallara Dön
                     </button>
                   </div>
 
-                  <div className="p-5 rounded-xl border border-[#E2E8F0] bg-white space-y-4">
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-[#64748B] font-mono">1. Sistem ve Motor Sağlık Durumu</h3>
+                  <div className="app-sec space-y-4">
+                    <h3 className="st-lbl">1. Sistem ve Motor Sağlık Durumu</h3>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                       {[
                         [
@@ -224,9 +203,9 @@ export function App() {
                           sysConfig?.gemini_configured || sysConfig?.groq_configured ? 'AKTİF' : 'MATEMATİKSEL FALLBACK',
                         ],
                         [
-                          'ElevenLabs Ses Sentezi',
-                          Boolean(sysConfig?.elevenlabs_configured),
-                          sysConfig?.elevenlabs_configured ? 'AKTİF' : 'SENTETİK WAV FALLBACK',
+                          'Ses Sentezi Motoru (TTS)',
+                          true,
+                          sysConfig?.elevenlabs_configured ? 'ELEVENLABS + EDGE/GEMINI' : 'EDGE NEURAL + GEMINI TTS',
                         ],
                         [
                           'FFmpeg Render Motoru',
@@ -239,9 +218,9 @@ export function App() {
                           sysConfig?.ytdlp_ready ? 'HAZIR' : 'BULUNAMADI',
                         ],
                       ].map(([label, ok, badge]) => (
-                        <div key={String(label)} className="p-3.5 rounded-xl border border-[#E2E8F0] flex items-center justify-between bg-[#F7F9FC]">
+                        <div key={String(label)} className="app-row-box flex items-center justify-between">
                           <span className="text-xs font-semibold text-[#07090E]">{String(label)}</span>
-                          <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${ok ? 'bg-emerald-500/10 text-emerald-700 border-emerald-500/20' : 'bg-amber-500/10 text-amber-700 border-amber-500/20'}`}>
+                          <span className={`app-badge ${ok ? 'st-ok' : 'st-warn'}`}>
                             {String(badge)}
                           </span>
                         </div>
@@ -249,13 +228,13 @@ export function App() {
                     </div>
                   </div>
 
-                  <div className="p-5 rounded-xl border border-[#E2E8F0] bg-white space-y-4">
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-[#64748B] font-mono">2. API Anahtarları Yapılandırması</h3>
+                  <div className="app-sec space-y-4">
+                    <h3 className="st-lbl">2. API Anahtarları Yapılandırması</h3>
                     <div className="space-y-3">
                       {[
                         [
                           'GEMINI_API_KEY',
-                          'Google Gemini 2.0 Flash — Ücretsiz / Hızlı AI Senaryo & Görsel Prompt Beyni',
+                          'Google Gemini 2.5 Flash — AI Yönetmen, Senaryo & Web Araştırma Beyni',
                           sysConfig?.gemini_masked || 'Tanımlı Değil',
                           geminiKey,
                           setGeminiKey,
@@ -274,14 +253,21 @@ export function App() {
                           elevenKey,
                           setElevenKey,
                         ],
+                        [
+                          'PEXELS_API_KEY',
+                          'Pexels (Opsiyonel Ücretsiz Stok Video) — Boş Sahnelere 9:16 HD Dikey Video Ekler',
+                          sysConfig?.pexels_masked || 'Tanımlı Değil',
+                          pexelsKey,
+                          setPexelsKey,
+                        ],
                       ].map(([envKey, desc, masked, val, setter]) => (
-                        <div key={String(envKey)} className="p-3.5 rounded-xl border border-[#E2E8F0] space-y-2 bg-[#F7F9FC]">
+                        <div key={String(envKey)} className="app-row-box space-y-2">
                           <div className="flex items-center justify-between">
                             <div>
                               <span className="text-xs font-mono font-bold text-[#07090E]">{String(envKey)}</span>
                               <p className="text-[11px] text-[#64748B]">{String(desc)}</p>
                             </div>
-                            <span className="px-2 py-0.5 rounded bg-[#EEF2F6] text-[10px] font-mono text-[#334155]">
+                            <span className="ch-kw">
                               {String(masked || 'Tanımlı Değil')}
                             </span>
                           </div>
@@ -290,7 +276,7 @@ export function App() {
                             value={String(val)}
                             onChange={(e) => (setter as (v: string) => void)(e.target.value)}
                             placeholder={`${String(envKey)} değerini girin...`}
-                            className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-mono text-[#07090E] outline-none focus:border-[#0A192F]"
+                            className="app-key-inp"
                           />
                         </div>
                       ))}
@@ -301,7 +287,7 @@ export function App() {
                         type="button"
                         disabled={isSavingConfig}
                         onClick={() => void handleSaveSystemConfig()}
-                        className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#0A192F] hover:bg-[#0F2544] text-white cursor-pointer disabled:opacity-50"
+                        className="st-btn-pri !py-2 !px-4"
                       >
                         {isSavingConfig ? 'Kaydediliyor...' : 'Ayarları Kaydet ve Motorları Güncelle'}
                       </button>
@@ -318,7 +304,6 @@ export function App() {
 
         <StatusBar />
       </main>
-      <ColdStartSplash />
       <ErrorModal />
       <ToastContainer />
     </div>

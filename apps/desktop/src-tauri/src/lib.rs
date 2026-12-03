@@ -82,9 +82,22 @@ fn is_route_allowed(route: &str) -> bool {
 fn resolve_route_timeout_secs(route: &str) -> u64 {
     let clean = route.trim().split('?').next().unwrap_or("");
     if clean.ends_with("/templates/from-url")
+        || clean.ends_with("/prototypes/create-original")
+        || clean.ends_with("/deconstruct")
         || clean.ends_with("/tts")
+        || clean.ends_with("/tts-preview")
+        || clean.ends_with("/generate-slot-image")
+        || clean.ends_with("/auto-fill-media")
+        || clean.ends_with("/replace-media")
+        || clean.ends_with("/publish-pack")
+        || clean.ends_with("/automation/run-now")
         || clean.ends_with("/render")
         || clean.ends_with("/render-job")
+        || clean.ends_with("/live-stats")
+        || clean.ends_with("/refresh-inspirations")
+        || clean.ends_with("/profile")
+        || clean.ends_with("/profile/refresh")
+        || clean == "/api/v1/discovery"
         || clean == "/api/v1/pipeline/audio"
         || clean == "/api/v1/audio"
         || clean == "/api/v1/pipeline/preview"
@@ -129,6 +142,7 @@ pub mod ipc {
         let mut builder = match method.to_uppercase().as_str() {
             "GET" => state.client.get(&url),
             "POST" => state.client.post(&url),
+            "PUT" => state.client.put(&url),
             "PATCH" => state.client.patch(&url),
             "DELETE" => state.client.delete(&url),
             m => return Err(format!("Unsupported method: {m}")),
@@ -140,10 +154,15 @@ pub mod ipc {
             builder = builder.json(b);
         }
 
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| format!("Request failed: {e}"))?;
+        let resp = builder.send().await.map_err(|e| {
+            if e.is_timeout() {
+                format!("Request failed: Zaman aşımı (TIMEOUT): {e}")
+            } else if e.is_connect() {
+                format!("Request failed: Sidecar bağlantısı reddedildi (CONNECT): {e}")
+            } else {
+                format!("Request failed: {e}")
+            }
+        })?;
 
         let status = resp.status().as_u16();
         let resp_body: serde_json::Value = resp
@@ -983,8 +1002,16 @@ mod tests {
     #[test]
     fn test_resolve_route_timeout_secs() {
         assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/templates/from-url"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/prototypes/create-original"), 180);
         assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/templates/tpl1/tts?lang=tr"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/channels/tts-preview"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/templates/tpl1/generate-slot-image"), 180);
         assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/templates/tpl1/render"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/live-stats"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/live-stats?refresh=true"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/profile"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/channels/ch1/profile/refresh"), 180);
+        assert_eq!(resolve_route_timeout_secs("/api/v1/discovery"), 180);
         assert_eq!(resolve_route_timeout_secs("/api/v1/pipeline/audio"), 180);
         assert_eq!(resolve_route_timeout_secs("/api/v1/pipeline/preview"), 180);
         assert_eq!(resolve_route_timeout_secs("/api/v1/jobs?limit=20"), 30);

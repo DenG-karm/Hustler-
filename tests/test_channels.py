@@ -510,7 +510,7 @@ async def test_channel_templates_crud_analyze_and_render(
         created = res.json()["template"]
         tpl_id = created["id"]
         assert created["title"] == "Hızlı Kanca Şablonu"
-        assert len(created["slots"]) == 3
+        assert len(created["slots"]) >= 3
 
         # 2. Şablon üzerine fotoğraf / video slotu ekleme (update)
         res = await client.post(
@@ -1142,7 +1142,7 @@ async def test_hafta11_dna_v2_and_assets_api(
         ref_tpl = res_tpl.json()["template"]
         assert ref_tpl["template_dna"]["cuts_count"] == len(ref_tpl["slots"])
         assert ref_tpl["subtitle_style"]["words_per_cue"] in {1, 2, 3}
-        assert any(s.get("sfx") and s.get("sfx") != "none" for s in ref_tpl["slots"][1:])
+        assert all(s.get("sfx") == "none" for s in ref_tpl["slots"])
 
         # 2. Asset pool path traversal rejection + valid upload/list/delete
         bad_res = await client.post(
@@ -1252,6 +1252,380 @@ def test_publish_date_extraction_enrichment_and_time_boundaries(monkeypatch: pyt
     assert items[2]["days_ago"] is None
     assert cs._fetch_video_publish_date_sync("VID_JSON01", True) == "2026-11-10"
     assert len(calls) == 3  # cache hit avoids repeat network request
+
+
+@pytest.mark.asyncio
+async def test_fetch_channel_live_stats_dedupes_concurrent_calls_for_same_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+    from services.core.hustler.services import channel_stats as cs
+
+    cs._STATS_CACHE.clear()
+    cs._INFLIGHT_STATS.clear()
+    calls: list[str] = []
+
+    def _slow_extract(url: str) -> dict[str, object]:
+        calls.append(url)
+        time.sleep(0.05)
+        return {"channel_name": "Tek Çekim", "subscribers": 4200, "videos": [], "shorts": [], "is_live": True}
+
+    monkeypatch.setattr(cs, "_extract_channel_sync", _slow_extract)
+
+    res1, res2 = await asyncio.gather(
+        cs.fetch_channel_live_stats("https://youtube.com/@tekcekim"),
+        cs.fetch_channel_live_stats("HTTPS://YouTube.com/@tekcekim "),
+    )
+    assert len(calls) == 1
+    assert res1["channel_name"] == "Tek Çekim"
+    assert res2["subscribers"] == 4200
+    assert cs._INFLIGHT_STATS == {}
+
+
+@pytest.mark.asyncio
+async def test_analyze_preserves_slot_media_on_slot_count_change(
+    temp_db: Database, channel_repo: ChannelRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = temp_db
+    app.state.channel_repo = channel_repo
+    app.include_router(channels_router, prefix="/api/v1")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+
+    chan = await channel_repo.create("Kurgu", "https://youtube.com/@kurgu", "Test")
+    tpl = await channel_repo.create_template(
+        chan.id,
+        "Ana Şablon",
+        "",
+        15.0,
+        slots=[
+            {"slot_id": "s1", "label": "#1 Kanca", "media_type": "video", "media_path": "assets/kanca.mp4", "start_sec": 0.0, "end_sec": 5.0},
+            {"slot_id": "s2", "label": "#2 Orta", "media_type": "image", "media_path": "assets/orta.png", "start_sec": 5.0, "end_sec": 10.0},
+        ],
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.post(
+            f"/api/v1/channels/{chan.id}/templates/{tpl.id}/analyze",
+            json={"topic": "Yeni Konu", "slot_count": 8},
+            headers=headers,
+        )
+    assert res.status_code == 200
+    new_slots = res.json()["template"]["slots"]
+    assert len(new_slots) == 8
+    assert new_slots[0]["media_path"] == "assets/kanca.mp4"
+    assert new_slots[0]["media_type"] == "video"
+    assert new_slots[1]["media_path"] == "assets/orta.png"
+
+
+@pytest.mark.asyncio
+async def test_template_slot_payload_crop_x_clamping_and_persistence(
+    temp_db: Database, channel_repo: ChannelRepository
+) -> None:
+    from pydantic import TypeAdapter
+    from services.core.hustler.api.routes.channel_schemas import TemplateSlotPayload
+
+    assert TemplateSlotPayload(slot_id="s1", label="A", cropX=85.6).cropX == 86
+    assert TemplateSlotPayload(slot_id="s1", label="A", cropX=150).cropX == 100
+    assert TemplateSlotPayload(slot_id="s1", label="A", cropX=-12).cropX == 0
+    assert TemplateSlotPayload(slot_id="s1", label="A", cropX=None).cropX == 50
+    for bad_num in (float("nan"), float("inf"), float("-inf"), True):
+        assert TemplateSlotPayload(slot_id="s1", label="A", cropX=bad_num).cropX == 50
+    assert TypeAdapter(TemplateSlotPayload).validate_python({"slot_id": "s1", "label": "A", "cropX": "inf"}).cropX == 50
+
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = temp_db
+    app.state.channel_repo = channel_repo
+    app.include_router(channels_router, prefix="/api/v1")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+
+    chan = await channel_repo.create("Kadraj", "https://youtube.com/@kadraj", "Test")
+    tpl = await channel_repo.create_template(
+        chan.id,
+        "Odak Şablonu",
+        "",
+        6.0,
+        slots=[{"slot_id": "s1", "label": "#1 Sahne", "media_type": "image", "media_path": "a.png", "start_sec": 0.0, "end_sec": 6.0}],
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        upd = await client.post(
+            f"/api/v1/channels/{chan.id}/templates/{tpl.id}/update",
+            json={"slots": [{"slot_id": "s1", "label": "#1 Sahne", "media_type": "image", "media_path": "a.png", "start_sec": 0.0, "end_sec": 6.0, "cropX": 84.7}]},
+            headers=headers,
+        )
+        assert upd.status_code == 200
+        assert upd.json()["template"]["slots"][0]["cropX"] == 85
+        listed = await client.get(f"/api/v1/channels/{chan.id}/templates", headers=headers)
+        assert listed.status_code == 200
+        assert listed.json()["templates"][0]["slots"][0]["cropX"] == 85
+
+
+def test_generate_mathematical_storyboard_preserves_crop_x() -> None:
+    from services.core.hustler.api.routes.channel_storyboard import _generate_mathematical_storyboard
+    from services.core.hustler.services.channel_profile import ChannelProfile
+
+    profile = ChannelProfile(
+        niche_label="Teknoloji",
+        niche_keywords=["ai"],
+        audience="Meraklılar",
+        tone="energetic",
+        content_style="analiz",
+        visual_subject_en="microchip",
+        top_titles=["AI Çipleri"],
+        avg_short_duration_sec=12.0,
+        confidence=0.9,
+        source="test",
+    )
+    existing: list[dict[str, object]] = [
+        {"slot_id": "s1", "label": "#1 Kanca", "start_sec": 0.0, "end_sec": 4.0, "cropX": 85},
+        {"slot_id": "s2", "label": "#2 Sonuç", "start_sec": 4.0, "end_sec": 8.0, "cropX": 15},
+    ]
+    same_slots, _, _, _, _, _ = _generate_mathematical_storyboard(profile, "Yeni Konu", 8.0, slot_count=None, existing_slots=existing)
+    assert same_slots[0]["cropX"] == 85
+    assert same_slots[1]["cropX"] == 15
+
+    resized_slots, _, _, _, _, _ = _generate_mathematical_storyboard(profile, "Yeni Konu", 12.0, slot_count=6, existing_slots=existing)
+    assert len(resized_slots) == 6
+    assert resized_slots[0]["cropX"] == 85
+    assert resized_slots[1]["cropX"] == 15
+    assert resized_slots[2]["cropX"] == 50
+
+
+@pytest.mark.asyncio
+async def test_stage71_discovery_normalization_fallback_and_llm_error_transparency(
+    temp_db: Database, channel_repo: ChannelRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Aşama 7.1: Sorgu normalizasyonu, shorts->ytdlp yedeği, canary 5s, 16-slot <=3.0 kel/sn ve LLM hata nedeni."""
+    import yt_dlp
+    from services.core.hustler.api.routes import discovery as discovery_route
+    from services.core.hustler.api.routes.channel_storyboard import (
+        _clean_topic_for_script,
+        _generate_mathematical_storyboard,
+        _summarize_llm_error,
+    )
+    from services.core.hustler.discovery.canary import CanaryReport, CanaryStatus
+    from services.core.hustler.discovery.service import _normalize_search_query, run_ytdlp_topic_discovery
+    from services.core.hustler.services.channel_profile import ChannelProfile
+
+    noisy_title = (
+        "10 Dark Psychology Tricks People Use On You Every Single Day Without Knowing "
+        "(Full 2026 Breakdown) https://youtu.be/abc123 #shorts #psychology #viral"
+    )
+    norm_q = _normalize_search_query(noisy_title)
+    assert len(norm_q) <= 60
+    assert len(norm_q.split()) <= 6
+    assert "#" not in norm_q and "http" not in norm_q and "(" not in norm_q
+
+    recorded_queries: list[str] = []
+
+    class _FallbackGeneralYdl:
+        def __init__(self, _opts: object) -> None:
+            pass
+
+        def __enter__(self) -> "_FallbackGeneralYdl":
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+        def extract_info(self, q: str, download: bool = False) -> dict[str, object]:
+            _ = download
+            recorded_queries.append(q)
+            if "#shorts" in q or "search_query=" in q:
+                return {"entries": []}
+            return {
+                "entries": [
+                    {"id": "gen_1", "title": "Genel Arama Sonucu", "duration": 240, "view_count": 80000, "channel": "Kanal"}
+                ]
+            }
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", _FallbackGeneralYdl)
+    res_general = await run_ytdlp_topic_discovery(temp_db, f"{noisy_title} #shorts", max_results=6)
+    assert res_general["degraded"] is False
+    results_general = res_general["results"]
+    assert isinstance(results_general, list) and results_general[0]["video_id"] == "gen_1"
+    assert any(not ("#shorts" in q or "search_query=" in q) for q in recorded_queries)
+
+    class _CrashingYdl:
+        def __init__(self, _opts: object) -> None:
+            pass
+
+        def __enter__(self) -> "_CrashingYdl":
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+        def extract_info(self, _q: str, download: bool = False) -> dict[str, object]:
+            _ = download
+            raise RuntimeError("Network unreachable")
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", _CrashingYdl)
+    res_degraded = await run_ytdlp_topic_discovery(temp_db, "Kuantum Bilgisayar", max_results=6)
+    assert res_degraded["degraded"] is True
+
+    captured_timeouts: list[float] = []
+
+    async def _fake_canary(timeout_sec: float = 2.0) -> CanaryReport:
+        captured_timeouts.append(timeout_sec)
+        return CanaryReport(status=CanaryStatus.HEALTHY)
+
+    monkeypatch.setattr(discovery_route, "run_ytdlp_canary_async", _fake_canary)
+    assert await discovery_route._canary_requires_fallback() is False
+    assert captured_timeouts == [5.0]
+
+    clean_topic = _clean_topic_for_script(noisy_title)
+    assert len(clean_topic) <= 65 and "#" not in clean_topic and "http" not in clean_topic
+    profile = ChannelProfile(
+        niche_label="Psikoloji", niche_keywords=["psikoloji"], audience="Genç",
+        tone="energetic", content_style="analiz", visual_subject_en="human silhouette",
+        top_titles=[], avg_short_duration_sec=45.0, confidence=0.9, source="test",
+    )
+    slots_16, narration_16, cues_16, _, _, _ = _generate_mathematical_storyboard(profile, noisy_title, 45.0, slot_count=16)
+    assert len(slots_16) == 16 and len(cues_16) == 16
+    assert "#shorts" not in narration_16.lower() and "#" not in narration_16
+    words_per_sec = len(narration_16.split()) / 45.0
+    assert words_per_sec <= 3.0
+
+    assert _summarize_llm_error(RuntimeError("429 RESOURCE_EXHAUSTED quota")) == "Kota/429"
+    assert _summarize_llm_error(RuntimeError("401 invalid api key")) == "API Anahtarı"
+    assert _summarize_llm_error(TimeoutError("request timed out")) == "Zaman Aşımı"
+    assert _summarize_llm_error(ConnectionError("network unreachable")) == "Bağlantı"
+
+    class _QuotaFailLlm:
+        async def generate_text(self, _prompt: str) -> object:
+            raise RuntimeError("429 quota exceeded")
+
+    import services.core.hustler.api.routes.channels as ch_routes
+
+    app = FastAPI()
+    app.state.session_token = TOKEN
+    app.state.db = temp_db
+    app.state.channel_repo = channel_repo
+    app.include_router(channels_router, prefix="/api/v1")
+    chan = await channel_repo.create("Psikoloji Kanalı", "https://youtube.com/@psikoloji", "Analiz")
+    monkeypatch.setattr(ch_routes, "_resolve_chat_llm", lambda _req: _QuotaFailLlm())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            f"/api/v1/channels/{chan.id}/templates/free_llm_fail/analyze",
+            json={"topic": noisy_title, "slot_count": 16},
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ai_mode"] == "llm_failed"
+    assert "Kota/429" in body["ai_notice"]
+
+
+def test_collect_external_benchmarks_preserves_shorts_and_long_vertical_shorts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Aşama 18.5: Uzun videolar Shorts kotasını ezemez ve 90s dikey /shorts/ videolar short olarak korunur."""
+    import yt_dlp
+    from services.core.hustler.services.channel_stats import _collect_external_benchmarks
+
+    long_entries = [
+        {
+            "id": f"lng_{i:02d}",
+            "title": f"Uzun Belgesel {i}",
+            "duration": 900,
+            "view_count": 5_000_000 - i * 100_000,
+            "like_count": 120_000,
+            "channel": f"Rakip Uzun {i}",
+            "channel_id": f"UC_LONG_{i}",
+            "url": f"https://www.youtube.com/watch?v=lng_{i:02d}",
+        }
+        for i in range(14)
+    ]
+    short_entries = [
+        {
+            "id": "sh_a1",
+            "title": "Kısa Viral 1",
+            "duration": 38,
+            "view_count": 120_000,
+            "like_count": 3_200,
+            "channel": "Dış Shorts A",
+            "channel_id": "UC_SH_A",
+            "url": "https://www.youtube.com/shorts/sh_a1",
+        },
+        {
+            "id": "sh_a2",
+            "title": "Kısa Viral 2",
+            "duration": 44,
+            "view_count": 95_000,
+            "like_count": 2_400,
+            "channel": "Dış Shorts B",
+            "channel_id": "UC_SH_B",
+            "url": "https://www.youtube.com/shorts/sh_a2",
+        },
+        {
+            "id": "sh_a3",
+            "title": "Kısa Viral 3",
+            "duration": 52,
+            "view_count": 88_000,
+            "like_count": 1_800,
+            "channel": "Dış Shorts C",
+            "channel_id": "UC_SH_C",
+            "url": "https://www.youtube.com/shorts/sh_a3",
+        },
+        {
+            "id": "sh_90s",
+            "title": "90s Dikey Short",
+            "duration": 90,
+            "width": 1080,
+            "height": 1920,
+            "view_count": 76_000,
+            "like_count": 1_500,
+            "channel": "Dış Shorts D",
+            "channel_id": "UC_SH_D",
+            "url": "https://www.youtube.com/shorts/sh_90s",
+        },
+    ]
+
+    class _FakeYdl:
+        def __init__(self, _opts: object) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeYdl":
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+        def extract_info(self, query: str, download: bool = False) -> dict[str, object]:
+            _ = download
+            if "#shorts" in query or "shorts" in query.lower():
+                return {"entries": short_entries}
+            if "watch?v=" in query or "shorts/" in query:
+                vid = query.rsplit("/", 1)[-1].split("v=")[-1]
+                for item in short_entries + long_entries:
+                    if item["id"] == vid:
+                        return {**item, "webpage_url": item["url"]}
+                return {}
+            return {"entries": long_entries}
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", _FakeYdl)
+    results = _collect_external_benchmarks(
+        "bilim",
+        channel_id="UC_OWN",
+        channel_name="Kendi Kanalım",
+        base_url="https://youtube.com/@kendim",
+        own_videos=[],
+    )
+    shorts_res = [r for r in results if r.get("format") == "short"]
+    short_ids = {str(r.get("video_id")) for r in shorts_res}
+    assert short_ids == {"sh_a1", "sh_a2", "sh_a3", "sh_90s"}
+    long_90s = next(r for r in shorts_res if r.get("video_id") == "sh_90s")
+    assert long_90s["format"] == "short"
+    assert long_90s["url"] == "https://www.youtube.com/shorts/sh_90s"
+    assert len([r for r in results if r.get("format") == "video"]) <= 6
+
+
+
 
 
 

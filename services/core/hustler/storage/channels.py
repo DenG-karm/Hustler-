@@ -258,7 +258,9 @@ class ChannelRepository:
                 created_at REAL NOT NULL,
                 profile_json TEXT,
                 ai_summary TEXT NOT NULL DEFAULT '',
-                ai_chat_json TEXT NOT NULL DEFAULT '[]'
+                ai_chat_json TEXT NOT NULL DEFAULT '[]',
+                live_stats_json TEXT NOT NULL DEFAULT '',
+                live_stats_updated_at REAL NOT NULL DEFAULT 0.0
             );
             """
         )
@@ -271,6 +273,8 @@ class ChannelRepository:
                 ("profile_json", "TEXT"),
                 ("ai_summary", "TEXT NOT NULL DEFAULT ''"),
                 ("ai_chat_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("live_stats_json", "TEXT NOT NULL DEFAULT ''"),
+                ("live_stats_updated_at", "REAL NOT NULL DEFAULT 0.0"),
             ),
         )
 
@@ -362,6 +366,9 @@ class ChannelRepository:
                 ("bgm_path", "TEXT NOT NULL DEFAULT ''"),
                 ("template_dna_json", "TEXT NOT NULL DEFAULT '{}'"),
             ),
+        )
+        await self.db.execute_write(
+            "UPDATE channel_templates SET mode = 'broll' WHERE mode = 'blueprint';"
         )
         await self.db.execute_write(
             "CREATE INDEX IF NOT EXISTS idx_templates_channel ON channel_templates(channel_id, created_at DESC);"
@@ -718,7 +725,7 @@ class ChannelRepository:
         except Exception:
             cues = []
         raw_mode = str(r[14] or "").strip() if len(r) > 14 and r[14] is not None else ""
-        mode_val = raw_mode if raw_mode in {"blueprint", "broll"} else None
+        mode_val = "broll" if raw_mode in {"blueprint", "broll"} else None
         mix_val = _parse_audio_mix(r[15]) if len(r) > 15 else _default_audio_mix()
         sub_style_val = _parse_subtitle_style(r[16]) if len(r) > 16 else None
         has_orig_val = _parse_optional_bool(r[17], True) if len(r) > 17 else True
@@ -774,7 +781,7 @@ class ChannelRepository:
         tid = template_id or f"tpl_{uuid.uuid4().hex[:10]}"
         now = time.time()
         clean_slots = slots or []
-        eff_mode = mode if mode in {"blueprint", "broll"} else None
+        eff_mode = "broll" if mode in {"blueprint", "broll"} else None
         eff_mix = dict(_default_audio_mix())
         if audio_mix is not None:
             eff_mix.update(audio_mix)
@@ -893,7 +900,7 @@ class ChannelRepository:
         if ex is None:
             return None
         now = time.time()
-        next_mode = mode if mode in {"blueprint", "broll"} else ex.mode
+        next_mode = "broll" if mode in {"blueprint", "broll"} else ("broll" if ex.mode == "blueprint" else ex.mode)
         next_mix = dict(ex.audio_mix)
         if audio_mix is not None:
             next_mix.update(audio_mix)
@@ -1023,3 +1030,35 @@ class ChannelRepository:
             (asset_id, channel_id),
         )
         return True
+
+    async def get_live_stats_cache(self, channel_id: str) -> tuple[dict[str, object] | None, float]:
+        """Kanalın SQLite'ta saklanan son canlı istatistik önbelleğini ve zaman damgasını döner."""
+        reader = await self.db.get_reader()
+        try:
+            async with reader.execute(
+                "SELECT live_stats_json, live_stats_updated_at FROM channels WHERE id = ?;",
+                (channel_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+        except sqlite3.OperationalError:
+            return None, 0.0
+        finally:
+            await reader.close()
+        if not row or not row[0]:
+            return None, 0.0
+        try:
+            parsed = json.loads(str(row[0]))
+            ts = float(str(row[1] or 0.0))
+            return (parsed, ts) if isinstance(parsed, dict) else (None, 0.0)
+        except Exception:
+            return None, 0.0
+
+    async def save_live_stats_cache(self, channel_id: str, live_data: dict[str, object]) -> float:
+        """Kanal canlı istatistik önbelleğini SQLite'a yazar ve güncelleme zaman damgasını döner."""
+        now = time.time()
+        payload = json.dumps(live_data, ensure_ascii=False)
+        await self.db.execute_write(
+            "UPDATE channels SET live_stats_json = ?, live_stats_updated_at = ? WHERE id = ?;",
+            (payload, now, channel_id),
+        )
+        return now

@@ -13,6 +13,7 @@ import {
   type ChannelCreatePayload,
   type ChannelItem,
   type ChannelLiveStats,
+  type DiscoveryFilterOpts,
   type DiscoveryItem,
   type FlowState,
   type VideoIdea,
@@ -41,8 +42,9 @@ export interface ChannelSlice {
   selectChannel: (id: string | null) => void
   updateChannel: (channelId: string, patch: { name?: string; description?: string }) => Promise<boolean>
   updateChannelSummary: (channelId: string, aiSummary: string) => Promise<void>
-  fetchChannelLiveStats: (channelId: string, refresh?: boolean) => Promise<ChannelLiveStats | null>
-  researchChannelContent: (channelId: string, query: string) => Promise<void>
+  fetchChannelLiveStats: (channelId: string, refresh?: boolean, silent?: boolean) => Promise<ChannelLiveStats | null>
+  refreshChannelInspirations: (channelId: string) => Promise<ChannelLiveStats | null>
+  researchChannelContent: (channelId: string, query: string, opts?: DiscoveryFilterOpts) => Promise<void>
   selectIdeaFromChannelAndStartFlow: (channelId: string, idea: DiscoveryItem | VideoIdea) => void
 }
 
@@ -60,6 +62,8 @@ function isFailed(resp: ProxyResponse<unknown> | undefined): boolean {
   return !resp || resp.status >= 400
 }
 
+const inFlightLiveStats = new Map<string, Promise<ChannelLiveStats | null>>()
+
 export function mapDiscoveryItemsToIdeas(items: DiscoveryItem[], topic: string): VideoIdea[] {
   return items.map((item, idx) => ({
     id: item.video_id ?? item.id ?? `idea_${idx + 1}`,
@@ -67,6 +71,7 @@ export function mapDiscoveryItemsToIdeas(items: DiscoveryItem[], topic: string):
     hook: item.hook ?? item.description ?? item.title ?? topic,
     score: typeof item.score === 'number' ? item.score : 85,
     viewCount: item.view_count ?? 0,
+    likeCount: item.like_count ?? 0,
     duration: item.duration,
     durationText: item.duration_text,
     format: item.format,
@@ -113,13 +118,6 @@ export const createChannelSlice: StateCreator<FlowState, [], [], ChannelSlice> =
         channels,
         isChannelsLoading: false,
         ...(stillExists ? {} : { activeChannelId: null, channelIdeas: [] }),
-      })
-
-      // Kanalların canlı YouTube abone ve üstverilerini arka planda hazırla
-      channels.forEach((c) => {
-        if (!get().channelLiveStats[c.id]) {
-          void get().fetchChannelLiveStats(c.id)
-        }
       })
     } catch (err: unknown) {
       surfaceError(set, err)
@@ -235,37 +233,79 @@ export const createChannelSlice: StateCreator<FlowState, [], [], ChannelSlice> =
       activeChannelId: id,
       ...(changed ? { channelIdeas: [], channelResearchQuery: '' } : {}),
     })
-    if (id) {
-      void get().fetchChannelLiveStats(id)
+    if (id && !get().channelLiveStats[id]) {
+      void get().fetchChannelLiveStats(id, false)
     }
   },
 
-  fetchChannelLiveStats: async (channelId: string, refresh = false) => {
+  fetchChannelLiveStats: async (channelId: string, refresh = false, silent = false) => {
+    const client = getIpcClient()
+    if (!client.proxyRequest) return null
+    const reqKey = `${channelId}:${refresh ? '1' : '0'}`
+    const existing = inFlightLiveStats.get(reqKey)
+    if (existing) return existing
+
+    const reqPromise = (async (): Promise<ChannelLiveStats | null> => {
+      if (!silent) set({ isLiveStatsLoading: true })
+      try {
+        const resp = await client.proxyRequest!(
+          'GET',
+          `/api/v1/channels/${channelId}/live-stats${refresh ? '?refresh=true' : ''}`
+        )
+        if (isFailed(resp) || !resp.body) {
+          if (!silent) set({ isLiveStatsLoading: false })
+          return null
+        }
+        const data = resp.body as { live_data?: ChannelLiveStats }
+        const liveStats = data.live_data ?? null
+        if (liveStats) {
+          set((s) => ({
+            channelLiveStats: { ...s.channelLiveStats, [channelId]: liveStats },
+            ...(silent ? {} : { isLiveStatsLoading: false }),
+            channels: s.channels.map((c) =>
+              c.id === channelId && liveStats.avatar_url
+                ? { ...c, avatar_url: liveStats.avatar_url }
+                : c
+            ),
+          }))
+          const staleSec = typeof liveStats.cached_at === 'number' && liveStats.cached_at > 0
+            ? Date.now() / 1000 - liveStats.cached_at
+            : 0
+          if (!refresh && staleSec > 1800) {
+            void get().fetchChannelLiveStats(channelId, true, true)
+          }
+          return liveStats
+        }
+        if (!silent) set({ isLiveStatsLoading: false })
+        return null
+      } catch (err: unknown) {
+        if (!silent) surfaceError(set, err)
+        if (!silent) set({ isLiveStatsLoading: false })
+        return null
+      } finally {
+        inFlightLiveStats.delete(reqKey)
+      }
+    })()
+
+    inFlightLiveStats.set(reqKey, reqPromise)
+    return reqPromise
+  },
+
+  refreshChannelInspirations: async (channelId: string) => {
     const client = getIpcClient()
     if (!client.proxyRequest) return null
     set({ isLiveStatsLoading: true })
     try {
-      const resp = await client.proxyRequest(
-        'GET',
-        `/api/v1/channels/${channelId}/live-stats${refresh ? '?refresh=true' : ''}`
-      )
+      const resp = await client.proxyRequest('POST', `/api/v1/channels/${channelId}/refresh-inspirations`, {})
       if (isFailed(resp) || !resp.body) {
         set({ isLiveStatsLoading: false })
         return null
       }
-      const data = resp.body as {
-        live_data?: ChannelLiveStats
-      }
-      const liveStats = data.live_data ?? null
+      const liveStats = (resp.body as { live_data?: ChannelLiveStats }).live_data ?? null
       if (liveStats) {
         set((s) => ({
           channelLiveStats: { ...s.channelLiveStats, [channelId]: liveStats },
           isLiveStatsLoading: false,
-          channels: s.channels.map((c) =>
-            c.id === channelId && liveStats.avatar_url
-              ? { ...c, avatar_url: liveStats.avatar_url }
-              : c
-          ),
         }))
         return liveStats
       }
@@ -278,7 +318,7 @@ export const createChannelSlice: StateCreator<FlowState, [], [], ChannelSlice> =
     }
   },
 
-  researchChannelContent: async (channelId: string, query: string) => {
+  researchChannelContent: async (channelId: string, query: string, opts?: DiscoveryFilterOpts) => {
     const topic = query.trim()
     if (topic.length < 2) {
       get().addToast({
@@ -291,7 +331,7 @@ export const createChannelSlice: StateCreator<FlowState, [], [], ChannelSlice> =
 
     set({ isChannelResearching: true, channelResearchQuery: topic })
     try {
-      const resp = await getIpcClient().runDiscovery(topic, channelId)
+      const resp = await getIpcClient().runDiscovery(topic, channelId, opts)
       if (isFailed(resp)) {
         surfaceError(set, resp)
         set({ isChannelResearching: false })

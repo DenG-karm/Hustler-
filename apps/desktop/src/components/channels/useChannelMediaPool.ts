@@ -59,10 +59,15 @@ export function useChannelMediaPool(
     } catch { /* ignore */ }
   }
 
+  const prependPoolAsset = (asset: ChannelMediaAsset) => {
+    setChannelAssets((prev) => [asset, ...prev.filter((a) => a.id !== asset.id)])
+  }
+
   return {
     channelAssets,
     isPoolBusy,
     handleAddPoolAsset,
     handleDeletePoolAsset,
+    prependPoolAsset,
   }
 }

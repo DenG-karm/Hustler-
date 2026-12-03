@@ -4,21 +4,38 @@ from dataclasses import field
 from typing import Annotated, Literal, Optional
 
 from fastapi import HTTPException, Request, status
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic.dataclasses import dataclass
 
 from services.core.hustler.api.routes.pipeline import StudioSubtitleStyle
 from services.core.hustler.db import Database
+from services.core.hustler.generators.timeline_compiler import clamp_clip_speed, clamp_crop_x, clamp_int_range
+from services.core.hustler.infrastructure.edge_tts_adapter import EDGE_VOICES
+from services.core.hustler.infrastructure.elevenlabs_voices import (
+    FALLBACK_ELEVENLABS_VOICES,
+    ElevenLabsVoiceSettingsPayload,
+)
+from services.core.hustler.infrastructure.gemini_tts_adapter import GEMINI_VOICES
 from services.core.hustler.storage.channels import Channel, ChannelRepository
 
 _VALID_LAYOUTS: frozenset[str] = frozenset({"fullscreen", "split_vertical", "center_overlay"})
 
+
+def _norm_mode_opt(v: object) -> object:
+    if v is None:
+        return None
+    s = str(v).strip()
+    return "broll" if s in {"blueprint", "broll"} else v
+
+
+def _norm_mode_req(v: object) -> object:
+    s = str(v).strip()
+    return "broll" if s in {"blueprint", "broll"} else v
+
 ELEVENLABS_VOICES: list[dict[str, str]] = [
-    {"voice_id": "21m00Tcm4TlvDq8ikWAM", "name": "Rachel — Dinamik & Net (Reels/Shorts)"},
-    {"voice_id": "pNInz6obpgDQGcFmaJgB", "name": "Adam — Derin & Belgesel Tonu"},
-    {"voice_id": "EXAVITQu4vr4xnSDxMaL", "name": "Bella — Akıcı & Hikaye Anlatıcı"},
-    {"voice_id": "ErXwobaYiN019PkySvjV", "name": "Antoni — Enerjik & Hızlı Kurgu"},
+    {"voice_id": v["voice_id"], "name": v["name"]} for v in FALLBACK_ELEVENLABS_VOICES
 ]
+STUDIO_VOICES: list[dict[str, str]] = [*GEMINI_VOICES, *EDGE_VOICES, *ELEVENLABS_VOICES]
 
 
 def default_metrics() -> dict[str, int | float]:
@@ -122,23 +139,65 @@ class TemplateSlotPayload:
     sfx: Optional[str] = "none"
     sfxVolume: Optional[float] = 0.8
     mediaOffsetSec: Optional[float] = 0.0
+    reference_frame: Optional[str] = None
+    cropX: int | float | None = 50
+    source_start_sec: float = 0.0
+    source_end_sec: float = 0.0
+    scale: int | float | None = 100
+    cropY: int | float | None = 50
+    clipSpeed: float | int | None = 1.0
+    clipVolume: int | float | None = 100
+    visual_source: Optional[str] = None
+    beat_role: Optional[str] = None
+
+    @field_validator("cropX", "cropY", mode="before")
+    @classmethod
+    def _normalize_crop_xy(cls, v: object) -> int:
+        return clamp_crop_x(v)
+
+    @field_validator("scale", mode="before")
+    @classmethod
+    def _normalize_scale(cls, v: object) -> int:
+        return clamp_int_range(v, 100, 220, 100)
+
+    @field_validator("clipSpeed", mode="before")
+    @classmethod
+    def _normalize_clip_speed(cls, v: object) -> float:
+        return clamp_clip_speed(v)
+
+    @field_validator("clipVolume", mode="before")
+    @classmethod
+    def _normalize_clip_vol(cls, v: object) -> int:
+        return clamp_int_range(v, 0, 150, 100)
+
+    def __post_init__(self) -> None:
+        self.cropX = clamp_crop_x(self.cropX)
+        self.cropY = clamp_crop_x(self.cropY)
+        self.scale = clamp_int_range(self.scale, 100, 220, 100)
+        self.clipSpeed = clamp_clip_speed(self.clipSpeed)
+        self.clipVolume = clamp_int_range(self.clipVolume, 0, 150, 100)
 
 
 @dataclass
 class TemplateCreateRequest:
     title: Annotated[str, Field(min_length=1)]
-    base_video_path: Annotated[str, Field(min_length=1)]
+    base_video_path: str = ""
     duration_sec: float = 15.0
     slots: list[TemplateSlotPayload] = field(default_factory=list)
     narration_script: str = ""
-    voice_id: str = "21m00Tcm4TlvDq8ikWAM"
-    mode: Optional[Literal["blueprint", "broll"]] = None
+    voice_id: str = ""
+    mode: Optional[Literal["broll"]] = None
     audio_mix: Optional[TemplateAudioMixPayload] = None
     subtitle_style: Optional[StudioSubtitleStyle] = None
     has_original_audio: Optional[bool] = None
     auto_ducking: Optional[bool] = None
     bgm_path: str = ""
     template_dna: Optional[dict[str, object]] = None
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, v: object) -> object:
+        return _norm_mode_opt(v)
 
 
 @dataclass
@@ -149,7 +208,7 @@ class TemplateUpdateRequest:
     narration_script: Optional[str] = None
     subtitle_cues: Optional[list[dict[str, object]]] = None
     voice_id: Optional[str] = None
-    mode: Optional[Literal["blueprint", "broll"]] = None
+    mode: Optional[Literal["broll"]] = None
     audio_mix: Optional[TemplateAudioMixPayload] = None
     subtitle_style: Optional[StudioSubtitleStyle] = None
     has_original_audio: Optional[bool] = None
@@ -161,6 +220,11 @@ class TemplateUpdateRequest:
     keepTemplateAudio: Optional[bool] = None
     subtitle: Optional[str] = None
     fitMode: Optional[str] = None
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, v: object) -> object:
+        return _norm_mode_opt(v)
 
 
 @dataclass
@@ -175,7 +239,7 @@ class TemplateTtsRequest:
     narration_script: Optional[str] = None
     voice_id: Optional[str] = None
     profile: str = "DRAFT"
-    mode: Literal["blueprint", "broll"] = "blueprint"
+    mode: Literal["broll"] = "broll"
     subtitle_style: Optional[StudioSubtitleStyle] = None
     original_audio: bool = True
     auto_ducking: bool = True
@@ -191,6 +255,12 @@ class TemplateTtsRequest:
     bgm_fade_in: float = 0.4
     bgm_fade_out: float = 0.8
     mask_source_caption: bool = False
+    voice_settings: Optional[ElevenLabsVoiceSettingsPayload] = None
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, v: object) -> object:
+        return _norm_mode_req(v)
 
 
 @dataclass
@@ -198,6 +268,7 @@ class TemplateTtsOnlyRequest:
     narration_script: Optional[str] = None
     voice_id: Optional[str] = None
     subtitle_style: Optional[StudioSubtitleStyle] = None
+    voice_settings: Optional[ElevenLabsVoiceSettingsPayload] = None
 
 
 @dataclass
@@ -212,6 +283,14 @@ class TemplateFromUrlRequest:
     url: Annotated[str, Field(min_length=5)]
     title: str = ""
     duration_sec: float = 18.0
+    mode: Literal["broll"] = "broll"
+    sensitivity: Literal["low", "normal", "high"] = "normal"
+    extract_audio_stt: bool = True
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, v: object) -> object:
+        return _norm_mode_req(v)
 
 
 @dataclass
@@ -236,6 +315,7 @@ class SystemConfigUpdateRequest:
     gemini_api_key: Optional[str] = None
     groq_api_key: Optional[str] = None
     elevenlabs_api_key: Optional[str] = None
+    pexels_api_key: Optional[str] = None
 
 
 @dataclass
@@ -244,3 +324,49 @@ class MediaAssetCreateRequest:
     file_path: Annotated[str, Field(min_length=1)]
     label: str = ""
     tags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TtsPreviewRequest:
+    voice_id: str = "edge:tr-TR-EmelNeural"
+    text: str = "Merhaba, bu ses Hustler Shorts stüdyosu için hazırlandı."
+    voice_settings: Optional[ElevenLabsVoiceSettingsPayload] = None
+
+
+@dataclass
+class SlotImageGenerateRequest:
+    slot_index: int = 0
+    prompt: str = ""
+    zone: Literal["a", "b"] = "a"
+    save_to_pool: bool = True
+
+
+@dataclass
+class ChannelStyleDnaRequest:
+    subtitle_style: StudioSubtitleStyle
+    dominant_transition: str = "cut"
+    transition_sequence: list[str] = field(default_factory=list)
+    avg_cut_sec: float = 2.4
+    sfx_pattern: list[str] = field(default_factory=list)
+    pacing_label: str = "Hızlı"
+
+
+@dataclass
+class OriginalPrototypeRequest:
+    prototype_title: Annotated[str, Field(min_length=1)]
+    prototype_hook: str = ""
+    source_channel: str = ""
+    source_url: str = ""
+    view_count: int = 0
+    like_count: int = 0
+    target_duration_sec: Optional[float] = None
+
+
+@dataclass
+class ReplaceSlotMediaRequest:
+    query: str = ""
+
+
+@dataclass
+class PublishPackRequest:
+    force_refresh: bool = False

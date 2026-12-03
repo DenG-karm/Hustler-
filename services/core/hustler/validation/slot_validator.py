@@ -29,6 +29,7 @@ from services.core.hustler.domain.models.template import (
     SlotSpec,
     TemplateSpec,
 )
+from services.core.hustler.infrastructure.win_proc import win_popen_kwargs
 from services.core.hustler.generators.ffmpeg_ast import Filter, FilterChain
 
 logger = structlog.get_logger()
@@ -91,6 +92,7 @@ def probe_media_file(file_path: str | Path) -> tuple[AssetType, Optional[int], O
         encoding="utf-8",
         errors="replace",
         check=False,
+        **win_popen_kwargs(),
     )
 
     if res.returncode != 0:

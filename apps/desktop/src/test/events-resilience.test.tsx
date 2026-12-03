@@ -122,8 +122,8 @@ describe('K-703: Tauri Event System, Hard-Cancel ve Yeniden Bağlanma (Resilienc
   const openStudioFromApp = async () => {
     useFlowStore.setState({ activeChannelId: 'ch_1', activeView: 'channels' })
     render(<App />)
-    await waitFor(() => expect(screen.getByText('Şablonlar')).toBeInTheDocument())
-    fireEvent.click(screen.getByText('Şablonlar'))
+    await waitFor(() => expect(screen.getByText('Üretim Stüdyosu')).toBeInTheDocument())
+    fireEvent.click(screen.getByText('Üretim Stüdyosu'))
     await waitFor(() => expect(screen.getByText('Test Şablonu')).toBeInTheDocument())
     fireEvent.click(screen.getByText('Test Şablonu'))
     await waitFor(() => expect(screen.getByTestId('shorts-production-studio')).toBeInTheDocument())

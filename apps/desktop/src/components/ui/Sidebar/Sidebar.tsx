@@ -1,6 +1,5 @@
 import { useState, type FC, type HTMLAttributes, type ReactNode } from 'react'
 import { cn } from '../../../lib/utils'
-import hustlerLogoUrl from '../../../assets/HustlerLogo.png'
 
 export interface SidebarItem {
   id: string
@@ -68,86 +67,58 @@ export const Sidebar: FC<SidebarProps> = ({
   }
 
   const defaultLogoNode = (
-    <img
-      src={hustlerLogoUrl}
-      alt="Hustler Logo"
-      data-testid="sidebar-logo"
-      className={cn(
-        'object-contain select-none transition-all duration-200',
-        isCollapsed
-          ? 'w-9 h-9 drop-shadow-sm'
-          : 'h-12 w-auto max-w-[170px] drop-shadow-md'
+    <div data-testid="sidebar-logo" className="flex items-center gap-2.5 min-w-0 select-none">
+      <div className="w-8 h-8 rounded-lg bg-[#0A192F] border border-[#1E3A5F] flex items-center justify-center shrink-0 shadow-xs">
+        <svg className="w-5 h-5" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="4.5" y="4.5" width="3.5" height="15" rx="0.7" fill="#FFFFFF" />
+          <rect x="7.5" y="10.2" width="9" height="3.2" fill="#FFFFFF" />
+          <rect x="14" y="10.2" width="3.5" height="9.3" rx="0.7" fill="#FFFFFF" />
+          <polygon points="14,4.3 20,7.2 14,10.1" fill="#2563EB" />
+        </svg>
+      </div>
+      {!isCollapsed && (
+        <div className="flex flex-col leading-tight min-w-0">
+          {title && <span className="text-sm font-bold tracking-tight text-[#0A192F] truncate">{title}</span>}
+          {subtitle && <span className="text-[10px] font-mono text-[#64748B] truncate">{subtitle}</span>}
+        </div>
       )}
-      draggable={false}
-    />
+    </div>
   )
 
   return (
     <aside
       aria-expanded={!isCollapsed}
-      className={cn(
-        'flex flex-col h-full bg-surface border-r border-border transition-[width] duration-200 ease-out select-none shrink-0 overflow-hidden',
-        isCollapsed ? 'w-16' : 'w-60',
-        className,
-      )}
+      className={cn('sb-aside', isCollapsed ? 'w-16' : 'w-60', className)}
       {...props}
     >
-      {/* Üst Başlık (Header - h-16) */}
-      <div className="h-16 flex items-center justify-between px-3 border-b border-border/80 shrink-0">
+      <div className="sb-hdr">
         {!isCollapsed ? (
           <>
             <div className="flex items-center min-w-0 flex-1 overflow-hidden">
               {logo || defaultLogoNode}
-              {(title || subtitle) && (
+              {logo && (title || subtitle) && (
                 <div className="sr-only">
                   {title && <span>{title}</span>}
                   {subtitle && <span>{subtitle}</span>}
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              onClick={handleToggle}
-              aria-label="Sidebarı Daralt"
-              title="Sidebarı Daralt"
-              className="w-7 h-7 rounded-md flex items-center justify-center text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/40 transition-colors shrink-0 cursor-pointer focus:outline-none"
-            >
-              <svg
-                className="w-4 h-4"
-                xmlns="http://www.w3.org/2000/svg"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                strokeWidth={1.75}
-              >
+            <button type="button" onClick={handleToggle} aria-label="Sidebarı Daralt" title="Sidebarı Daralt" className="sb-col">
+              <svg className="w-4 h-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
               </svg>
             </button>
           </>
         ) : (
-          <button
-            type="button"
-            onClick={handleToggle}
-            aria-label="Sidebarı Genişlet"
-            title="Sidebarı Genişlet"
-            className="w-10 h-10 mx-auto rounded-lg flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer focus:outline-none"
-          >
-            <svg
-              className="w-5 h-5"
-              xmlns="http://www.w3.org/2000/svg"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              strokeWidth={1.75}
-            >
+          <button type="button" onClick={handleToggle} aria-label="Sidebarı Genişlet" title="Sidebarı Genişlet" className="sb-exp">
+            <svg className="w-5 h-5" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}>
               <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" />
             </svg>
           </button>
         )}
       </div>
 
-      {/* Navigasyon Öğeleri (Sade ve Yumuşak — Outline/Ring Yok) */}
-      <nav className="flex-1 overflow-y-auto overflow-x-hidden px-2 py-2.5 space-y-1" aria-label="Ana Menü">
+      <nav className="sb-nav" aria-label="Ana Menü">
         {items.map((item) => {
           const isActive = !!item.active
           const renderedIcon = item.icon ?? getTechnicalIcon(item.id)
@@ -157,46 +128,13 @@ export const Sidebar: FC<SidebarProps> = ({
               type="button"
               onClick={item.onClick}
               title={isCollapsed ? item.label : undefined}
-              className={cn(
-                'group relative w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-xs transition-colors duration-150 text-left cursor-pointer outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0',
-                isActive
-                  ? 'bg-zinc-200/80 dark:bg-zinc-800/80 text-zinc-900 dark:text-zinc-100 font-medium'
-                  : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-200/50 dark:hover:bg-zinc-800/40',
-                isCollapsed && 'justify-center px-0',
-              )}
+              className={cn('sb-btn outline-none', isActive ? 'sb-btn-on font-medium dark:bg-zinc-800/80' : 'sb-btn-off', isCollapsed && 'justify-center px-0')}
             >
-              {/* Sol Kenarda 2px Yumuşak Vurgu Çizgisi */}
-              {isActive && (
-                <span
-                  className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-teal-400"
-                  aria-hidden="true"
-                />
-              )}
-
-              <span
-                className={cn(
-                  'shrink-0 flex items-center justify-center w-5 h-5 transition-colors',
-                  isActive
-                    ? 'text-teal-500 dark:text-teal-400'
-                    : 'text-zinc-400 group-hover:text-zinc-700 dark:group-hover:text-zinc-200',
-                )}
-              >
-                {renderedIcon}
-              </span>
-
-              {!isCollapsed && (
-                <span className="truncate flex-1">{item.label}</span>
-              )}
-
+              {isActive && <span className="sb-bar" aria-hidden="true" />}
+              <span className={cn('sb-ico', isActive ? 'text-teal-500' : 'text-zinc-400')}>{renderedIcon}</span>
+              {!isCollapsed && <span className="truncate flex-1">{item.label}</span>}
               {!isCollapsed && item.badge !== undefined && (
-                <span
-                  className={cn(
-                    'px-1.5 py-0.5 text-[10px] font-mono rounded shrink-0',
-                    isActive
-                      ? 'bg-teal-500/15 text-teal-600 dark:text-teal-300 font-medium'
-                      : 'bg-zinc-200/70 dark:bg-zinc-800/70 text-zinc-500 dark:text-zinc-400',
-                  )}
-                >
+                <span className={cn('sb-bdg', isActive ? 'bg-teal-500/15 text-teal-600 font-medium' : 'bg-zinc-200/70 text-zinc-500')}>
                   {item.badge}
                 </span>
               )}
@@ -205,15 +143,10 @@ export const Sidebar: FC<SidebarProps> = ({
         })}
       </nav>
 
-      {/* Alt Bilgi (Footer - h-12) */}
-      <div className="h-12 px-3 border-t border-border/80 flex items-center justify-between shrink-0 overflow-hidden mt-auto">
+      <div className="sb-ft">
         {isCollapsed ? (
-          <div
-            className="w-full flex items-center justify-center"
-            title="Hustler Core v1.0.0 — Zero-Net Aktif"
-            data-testid="sidebar-footer-collapsed"
-          >
-            <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+          <div className="w-full flex items-center justify-center" title="Hustler Core v1.0.0 — Zero-Net Aktif" data-testid="sidebar-footer-collapsed">
+            <span className="sb-dot" />
             {footer && <div className="hidden">{footer}</div>}
           </div>
         ) : footer ? (
@@ -221,14 +154,10 @@ export const Sidebar: FC<SidebarProps> = ({
         ) : (
           <div className="w-full flex items-center justify-between gap-2 min-w-0 overflow-hidden">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-              <span className="text-[11px] text-zinc-400 truncate">
-                Yerel Motor (v1.0.0)
-              </span>
+              <span className="sb-dot" />
+              <span className="text-[11px] text-zinc-400 truncate">Yerel Motor (v1.0.0)</span>
             </div>
-            <span className="px-1.5 py-0.5 rounded bg-zinc-800/80 text-zinc-300 border border-zinc-700/60 text-[9px] font-mono font-medium shrink-0">
-              ZERO-NET
-            </span>
+            <span className="sb-znet">ZERO-NET</span>
           </div>
         )}
       </div>

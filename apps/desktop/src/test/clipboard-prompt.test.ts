@@ -396,7 +396,7 @@ describe('K-705: UI Entegrasyonu — Tek Stüdyo Prompt Kopyalama', () => {
       })
     )
 
-    fireEvent.click(screen.getByText('2. Sahne & FX'))
+    fireEvent.click(screen.getByRole('button', { name: 'Sahne' }))
     const copyBtn = screen.getByTitle('Kopyala')
     fireEvent.click(copyBtn)
 
@@ -435,7 +435,7 @@ describe('K-705: UI Entegrasyonu — Tek Stüdyo Prompt Kopyalama', () => {
       })
     )
 
-    fireEvent.click(screen.getByText('2. Sahne & FX'))
+    fireEvent.click(screen.getByRole('button', { name: 'Sahne' }))
     fireEvent.click(screen.getByTitle('Kopyala'))
 
     await waitFor(() => {

@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-11-18T08:29:37.295361+00:00",
+  "timestamp": "2026-11-24T09:11:48.797023+00:00",
   "gate_passed": true,
   "open_issues": 0,
   "license_violations": 0,
@@ -26,8 +26,8 @@
   },
   "supply_chain_audit": {
     "passed": true,
-    "total_packages_scanned": 525,
-    "python_packages_count": 61,
+    "total_packages_scanned": 535,
+    "python_packages_count": 71,
     "frontend_packages_count": 186,
     "rust_packages_count": 278,
     "license_violations": []

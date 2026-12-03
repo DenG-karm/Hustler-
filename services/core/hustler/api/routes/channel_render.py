@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
 import shutil
-from typing import Literal, Optional
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 import structlog
@@ -13,7 +13,6 @@ import structlog
 from services.core.hustler.api.auth import verify_token
 from services.core.hustler.api.routes.channel_media import build_template_cues
 from services.core.hustler.api.routes.channel_schemas import (
-    _VALID_LAYOUTS,
     TemplateTtsOnlyRequest,
     TemplateTtsRequest,
     get_channel_repo,
@@ -22,42 +21,70 @@ from services.core.hustler.api.routes.pipeline import (
     AudioRequest,
     _get_cpu_budget,
     _handle_render_cancellation,
-    _resolve_subtitle_style,
-    generate_audio,
+    generate_audio as generate_audio,
 )
 from services.core.hustler.db import Database
 from services.core.hustler.domain.models.profile import RenderProfile
-from services.core.hustler.generators.subtitle_generator import (
-    AssDocument,
-    word_timings_from_slots,
-)
-from services.core.hustler.generators.timeline_compiler import (
-    MIN_CLIP_SEC,
-    AudioMixSpec,
-    SlotClip,
-    TimelineCompiler,
-    has_audio_stream,
-)
+from services.core.hustler.generators.timeline_compiler import TimelineCompiler
 from services.core.hustler.infrastructure.event_broker import EventBroker
+from services.core.hustler.infrastructure.timestamp_normalizer import WordTiming
+from services.core.hustler.infrastructure.win_proc import win_popen_kwargs
 from services.core.hustler.render.ffmpeg_runner import (
-    FFmpegRunner,
-    RenderFailed,
-    RenderProgress,
-    RenderStalled,
-    RenderTimeout,
+    FFmpegRunner, RenderFailed, RenderProgress, RenderStalled, RenderTimeout,
 )
-from services.core.hustler.storage.channels import ChannelRepository, ChannelTemplate
-from services.core.hustler.storage.jobs import (
-    TERMINAL_STATUSES,
-    JobRepository,
-    JobStateError,
-    JobStatus,
+from services.core.hustler.services.template_audio_extractor import compute_audio_waveform_peaks
+from services.core.hustler.services.template_render_prep import (
+    _next_reels_output_path as _next_reels_output_path,
+    _parse_word_timings,
+    _prepare_template_render,
+    _PreparedTemplateRender,
+    _sync_slot_subtitles_to_ass as _sync_slot_subtitles_to_ass,
 )
+from services.core.hustler.storage.channels import ChannelRepository
+from services.core.hustler.storage.jobs import TERMINAL_STATUSES, JobRepository, JobStateError, JobStatus
 
 logger = structlog.get_logger()
 router = APIRouter(dependencies=[Depends(verify_token)])
 
 _FFMPEG_LOG_TAIL_CHARS = 800
+
+
+def _scale_slots_to_duration(slots: list[dict[str, object]], target_dur: float) -> list[dict[str, object]]:
+    if not slots or target_dur <= 0:
+        return slots
+    old_total = max(0.5, float(str(slots[-1].get("end_sec") or target_dur)))
+    ratio = target_dur / old_total
+    scaled: list[dict[str, object]] = []
+    cursor = 0.0
+    for idx, slot in enumerate(slots):
+        item = dict(slot)
+        seg = max(0.5, (float(str(slot.get("end_sec", 0.0))) - float(str(slot.get("start_sec", 0.0)))) * ratio)
+        st = round(cursor, 1)
+        en = round(target_dur, 1) if idx == len(slots) - 1 else max(round(st + 0.5, 1), round(cursor + seg, 1))
+        item["start_sec"], item["end_sec"] = st, en
+        cursor = en
+        scaled.append(item)
+    return scaled
+
+
+def _sync_slot_texts_from_words(slots: list[dict[str, object]], words: list[WordTiming]) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for s in slots:
+        item = dict(s)
+        st, en = float(str(s.get("start_sec", 0.0))), float(str(s.get("end_sec", 0.0)))
+        hits = [w.word for w in words if st <= ((w.start_ms + w.end_ms) / 2000.0) < en]
+        if hits:
+            item["subtitle"] = " ".join(hits)
+        out.append(item)
+    return out
+
+
+def _build_tts_dna(base_dna: dict[str, object] | None, voice_settings: object, audio_path: str) -> dict[str, object]:
+    peaks = compute_audio_waveform_peaks(Path(audio_path), bars=64)
+    next_dna: dict[str, object] = {**(base_dna or {}), "voice_settings": voice_settings}
+    if peaks:
+        next_dna["waveform_peaks"] = peaks
+    return next_dna
 
 
 @router.post("/channels/{channel_id}/templates/{template_id}/tts")
@@ -75,39 +102,34 @@ async def synthesize_template_voice(
     narration = (payload.narration_script or tpl.narration_script or tpl.title).strip()
     voice_id = (payload.voice_id or tpl.voice_id or "21m00Tcm4TlvDq8ikWAM").strip()
     audio_res = await generate_audio(
-        AudioRequest(script_id=tpl.id, text=narration, voice_id=voice_id, subtitle_style=payload.subtitle_style),
+        AudioRequest(
+            script_id=tpl.id, text=narration, voice_id=voice_id,
+            subtitle_style=payload.subtitle_style, voice_settings=payload.voice_settings,
+        ),
         request,
     )
     audio_path = str(audio_res.get("audio_path") or f"cache_audio/{tpl.id}.wav")
     ass_path = str(audio_res.get("ass_path") or f"cache_audio/{tpl.id}.ass")
     dur = float(str(audio_res.get("duration_seconds") or tpl.duration_sec))
-    cues = build_template_cues(narration, dur)
+    raw_cues = audio_res.get("subtitle_cues")
+    cues = [dict(c) for c in raw_cues if isinstance(c, dict)] if isinstance(raw_cues, list) and raw_cues else build_template_cues(narration, dur)
+    wt = _parse_word_timings(audio_res.get("word_timings"))
+    scaled = _scale_slots_to_duration(tpl.slots, dur) if abs(dur - tpl.duration_sec) >= 0.2 else [dict(s) for s in tpl.slots]
+    new_slots = _sync_slot_texts_from_words(scaled, wt) if wt else scaled
+    has_real = bool(audio_res.get("has_real_alignment"))
+    _sync_slot_subtitles_to_ass(new_slots, ass_path, dur, TemplateTtsRequest(subtitle_style=payload.subtitle_style), has_real_alignment=has_real, word_timings=wt)
+    vs_dict = asdict(payload.voice_settings.to_settings()) if payload.voice_settings is not None else None
+    next_dna = _build_tts_dna(tpl.template_dna, vs_dict, audio_path)
     updated = await repo.update_template(
-        channel_id, template_id, narration_script=narration, subtitle_cues=cues,
-        voice_id=voice_id, audio_path=audio_path, ass_path=ass_path,
+        channel_id, template_id, duration_sec=dur, slots=new_slots, narration_script=narration,
+        subtitle_cues=cues, voice_id=voice_id, audio_path=audio_path, ass_path=ass_path, template_dna=next_dna,
     )
-    return {"template": (updated or tpl).to_dict(), "audio_path": audio_path, "ass_path": ass_path, "duration_seconds": dur}
-
-
-def _template_slot_clips(slots: list[dict[str, object]], fallback_sec: float) -> list[SlotClip]:
-    clips = [
-        SlotClip(
-            start_sec=float(str(s.get("start_sec", 0.0))),
-            end_sec=float(str(s.get("end_sec", fallback_sec))),
-            layout=str(s.get("layout")) if s.get("layout") in _VALID_LAYOUTS else "fullscreen",
-            transition=str(s.get("transition") or "crossfade"),
-            motion=str(s.get("motionEffect") or "none"),
-            keep_template_audio=s.get("keepTemplateAudio") is not False,
-            fit_mode="contain" if s.get("fitMode") == "contain" else "cover",
-            media=(str(s.get("media_path") or ""),) if str(s.get("media_path") or "") else (),
-            media_b=str(s.get("media_path_b") or ""),
-            sfx=str(s.get("sfx") or "none"),
-            sfx_volume=float(str(s.get("sfxVolume", 0.8))),
-            media_offset_sec=max(0.0, float(str(s.get("mediaOffsetSec", 0.0)))),
-        )
-        for s in slots
-    ]
-    return clips or [SlotClip(0.0, max(fallback_sec, MIN_CLIP_SEC))]
+    return {
+        "template": (updated or tpl).to_dict(), "audio_path": audio_path, "ass_path": ass_path,
+        "duration_seconds": dur, "subtitle_cues": cues, "has_real_alignment": has_real,
+        "tts_mode": str(audio_res.get("tts_mode") or ("elevenlabs" if has_real else "fallback")),
+        "tts_notice": str(audio_res.get("tts_notice") or ""),
+    }
 
 
 async def _run_render_ffmpeg(cmd: list[str], required_inputs: list[str], output_path: str) -> None:
@@ -122,107 +144,11 @@ async def _run_render_ffmpeg(cmd: list[str], required_inputs: list[str], output_
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.unlink(missing_ok=True)
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, **win_popen_kwargs())
     _, stderr = await proc.communicate()
     if proc.returncode != 0 or not out.is_file() or out.stat().st_size <= 0:
         logger.warning("template_render_failed", returncode=proc.returncode, stderr_tail=stderr.decode("utf-8", errors="replace")[-_FFMPEG_LOG_TAIL_CHARS:])
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"FFmpeg render başarısız oldu (çıkış kodu {proc.returncode}). Ayrıntılar günlükte.")
-
-
-@dataclass(frozen=True)
-class _PreparedTemplateRender:
-    channel_id: str
-    template_id: str
-    narration: str
-    voice_id: str
-    audio_path: str
-    ass_path: str
-    dur: float
-    cues: list[dict[str, object]]
-    clips: list[SlotClip]
-    prof: RenderProfile
-    encoder: str
-    total_sec: float
-    mode: Literal["blueprint", "broll"]
-    base_video: str
-    mix: AudioMixSpec
-    required_inputs: list[str]
-    out_rel: str
-
-
-def _validate_render_inputs(
-    tpl: ChannelTemplate, clips: list[SlotClip], audio_path: str, mode: Literal["blueprint", "broll"], bgm_path: str = ""
-) -> tuple[bool, list[str]]:
-    slot_files = [p for c in clips for p in (*c.media, *((c.media_b,) if c.media_b else ())) if p]
-    use_base = bool(tpl.base_video_path) and mode == "blueprint"
-    if not slot_files and not use_base:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Render için en az bir sahne medyası gerekir (B-Roll modunda referans video kullanılmaz).")
-    required = [audio_path, *slot_files, *([tpl.base_video_path] if use_base else []), *([bgm_path] if bgm_path else [])]
-    missing = [Path(p).name for p in required if not Path(p).is_file()]
-    if missing:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"Render için eksik medya dosyası: {', '.join(missing)}")
-    return use_base, required
-
-
-def _sync_slot_subtitles_to_ass(slots: list[dict[str, object]], ass_path: str, dur: float, payload: TemplateTtsRequest) -> None:
-    timings = word_timings_from_slots(slots, dur)
-    if not timings:
-        return
-    ass_file = Path(ass_path)
-    ass_file.parent.mkdir(parents=True, exist_ok=True)
-    ass_file.write_text(AssDocument.generate(timings, _resolve_subtitle_style(payload.subtitle_style)), encoding="utf-8")
-
-
-async def _prepare_template_render(
-    channel_id: str, template_id: str, payload: TemplateTtsRequest, request: Request
-) -> tuple[ChannelRepository, ChannelTemplate, _PreparedTemplateRender]:
-    import services.core.hustler.api.routes.channels as ch_routes
-
-    repo = get_channel_repo(request)
-    tpl = await ch_routes._ensure_template(repo, channel_id, template_id)
-    if tpl is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Şablon bulunamadı")
-    if not shutil.which("ffmpeg"):
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="FFmpeg bulunamadı. Render için FFmpeg kurulu ve PATH üzerinde olmalıdır.")
-
-    narration = (payload.narration_script or tpl.narration_script or tpl.title).strip()
-    voice_id = (payload.voice_id or tpl.voice_id or "21m00Tcm4TlvDq8ikWAM").strip()
-    audio_res = await generate_audio(AudioRequest(script_id=tpl.id, text=narration, voice_id=voice_id, subtitle_style=payload.subtitle_style), request)
-    audio_path = str(audio_res.get("audio_path") or f"cache_audio/{tpl.id}.wav")
-    ass_path = str(audio_res.get("ass_path") or f"cache_audio/{tpl.id}.ass")
-    dur = float(str(audio_res.get("duration_seconds") or tpl.duration_sec))
-    _sync_slot_subtitles_to_ass(tpl.slots, ass_path, dur, payload)
-    cues = build_template_cues(narration, dur)
-    clips = _template_slot_clips(tpl.slots, dur)
-    bgm_path = payload.bgm_path.strip() or tpl.bgm_path
-    use_base, required = _validate_render_inputs(tpl, clips, audio_path, payload.mode, bgm_path)
-    prof = RenderProfile.FINAL if payload.profile.upper() == "FINAL" else RenderProfile.DRAFT
-    encoder = await ch_routes._resolve_active_encoder(payload.profile, request)
-    template_audio = use_base and payload.original_audio and payload.template_volume > 0 and await asyncio.to_thread(has_audio_stream, tpl.base_video_path)
-    mask_caption = bool(payload.mask_source_caption or (payload.subtitle_style and payload.subtitle_style.mask_source_caption))
-    mix = AudioMixSpec(
-        template_volume=payload.template_volume / 100,
-        voice_volume=payload.voice_volume / 100,
-        duck=payload.auto_ducking,
-        template_available=template_audio,
-        speed=payload.speed,
-        bgm_path=bgm_path,
-        bgm_volume=payload.bgm_volume / 100,
-        sfx_volume=payload.sfx_volume / 100,
-        duck_level=payload.duck_level,
-        suppress_vocals=payload.suppress_vocals,
-        bgm_offset_sec=payload.bgm_offset_sec,
-        bgm_fade_in=payload.bgm_fade_in,
-        bgm_fade_out=payload.bgm_fade_out,
-        mask_source_caption=mask_caption,
-        caption_y_pct=payload.subtitle_style.yPct if payload.subtitle_style else 78,
-    )
-    prep = _PreparedTemplateRender(
-        channel_id=channel_id, template_id=template_id, narration=narration, voice_id=voice_id, audio_path=audio_path, ass_path=ass_path,
-        dur=dur, cues=cues, clips=clips, prof=prof, encoder=encoder, total_sec=max(c.end_sec for c in clips),
-        mode=payload.mode, base_video=tpl.base_video_path if use_base else "", mix=mix, required_inputs=required, out_rel=f"renders/{tpl.id}_reels.mp4",
-    )
-    return repo, tpl, prep
 
 
 def _build_template_cmd(prep: _PreparedTemplateRender, encoder_override: str | None = None) -> list[str]:

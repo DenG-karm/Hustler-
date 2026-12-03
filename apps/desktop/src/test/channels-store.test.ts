@@ -170,12 +170,32 @@ describe('Zustand Channel Slice ve Akış Köprüsü Testleri', () => {
     expect(useFlowStore.getState().channelLiveStats['chn_101']?.subscribers_formatted).toBe('522.00M')
   })
 
-  it('deriveGlobalViralPrototypes sahte şablon döndürmemeli, yalnızca gerçek YouTube verilerini dönüştürmelidir', () => {
-    // Canlı veri ve arama yokken boş dizi dönmeli (sahte kart olmamalı)
+  it('selectChannel önbellekte veri varsa tekrar yüklemez ve 30dk eski önbellekte sessiz arka plan yenilemesi başlatır', async () => {
+    const staleCachedAt = Math.floor(Date.now() / 1000) - 2400
+    const freshData = {
+      channel_id: 'chn_101', channel_name: 'Yapay Zeka & Gelecek', channel_url: 'https://youtube.com/@ai_future',
+      avatar_url: null, description: '', subscribers: 10000, subscribers_formatted: '10K',
+      videos: [], shorts: [], total_fetched_videos: 0, total_fetched_shorts: 0,
+      avg_views_sample: 0, avg_views_formatted: '0', is_live: true, fetched_at: Date.now(),
+    }
+    mockClient.proxyRequest = vi.fn()
+      .mockResolvedValueOnce({ status: 200, body: { live_data: { ...freshData, cached: true, cached_at: staleCachedAt } } })
+      .mockResolvedValueOnce({ status: 200, body: { live_data: { ...freshData, subscribers: 10500, subscribers_formatted: '10.5K', cached: false, cached_at: Date.now() / 1000 } } })
+
+    await useFlowStore.getState().fetchChannelLiveStats('chn_101', false)
+    await vi.waitFor(() => expect(useFlowStore.getState().channelLiveStats['chn_101']?.subscribers).toBe(10500))
+    expect(mockClient.proxyRequest).toHaveBeenNthCalledWith(1, 'GET', '/api/v1/channels/chn_101/live-stats')
+    expect(mockClient.proxyRequest).toHaveBeenNthCalledWith(2, 'GET', '/api/v1/channels/chn_101/live-stats?refresh=true')
+
+    // Bellekte dolu iken selectChannel tekrar ağ isteği tetiklemez
+    useFlowStore.getState().selectChannel('chn_101')
+    expect(mockClient.proxyRequest).toHaveBeenCalledTimes(2)
+  })
+
+  it('deriveGlobalViralPrototypes yalnızca dış kanal referanslarını ve beğeni bilgisini döndürür, kendi kanalını ASLA döndürmez', () => {
     const empty = deriveGlobalViralPrototypes('Test Kanal', 'Bilim', 'https://youtube.com/@test', [], null)
     expect(empty).toEqual([])
 
-    // Gerçek canlı veriler verildiğinde yalnızca onları dönüştürmeli
     const realProtos = deriveGlobalViralPrototypes('Test Kanal', 'Bilim', 'https://youtube.com/@test', [], {
       channel_id: 'chn_101',
       channel_name: 'Test Kanal',
@@ -185,55 +205,33 @@ describe('Zustand Channel Slice ve Akış Köprüsü Testleri', () => {
       subscribers: 1000,
       subscribers_formatted: '1.0K',
       videos: [
-        { id: 'v_real_1', type: 'video', title: 'Gerçek Kanal Videosu', url: 'https://www.youtube.com/watch?v=v_real_1', view_count: 45000, duration: 300 },
+        { id: 'v_real_1', type: 'video', title: 'Kendi Uzun Videom', url: 'https://www.youtube.com/watch?v=v_real_1', view_count: 95000, duration: 300 },
       ],
-      shorts: [],
-      niche_benchmarks: [
-        { video_id: 'bm_real_1', title: 'Gerçek Niş Videosu', view_count: 120000, duration: 40, duration_text: '0:40', format: 'short', channel_name: 'Rakip Kanal', score: 88 },
-      ],
-      total_fetched_videos: 1,
-      total_fetched_shorts: 0,
-      avg_views_sample: 45000,
-      avg_views_formatted: '45.0K',
-      is_live: true,
-      fetched_at: Date.now(),
-    })
-
-    expect(realProtos).toHaveLength(2)
-    expect(realProtos[0].id).toBe('bm_real_1')
-    expect(realProtos[0].categoryLabel).toBe('Dış Referans')
-    expect(realProtos[0].globalViewsFormatted).toBe('120.0K İzlenme')
-    expect(realProtos[1].id).toBe('v_real_1')
-    expect(realProtos[1].globalViewsFormatted).toBe('45.0K İzlenme')
-
-    const onlyExternal = deriveGlobalViralPrototypes('Test Kanal', 'Bilim', 'https://youtube.com/@test', [], {
-      channel_id: 'chn_101',
-      channel_name: 'Test Kanal',
-      channel_url: 'https://youtube.com/@test',
-      avatar_url: null,
-      description: 'Bilim',
-      subscribers: 1000,
-      subscribers_formatted: '1.0K',
-      videos: [],
       shorts: [
         { id: 'own_sh_1', type: 'short', title: 'Kendi Shortum', url: 'https://www.youtube.com/shorts/own_sh_1', view_count: 99999, duration: 30 },
       ],
       niche_benchmarks: [
-        { video_id: 'ext_sh_1', title: 'Dış Shorts Referans', view_count: 50000, duration: 32, duration_text: '0:32', format: 'short', channel_name: 'Başka Kanal' },
+        { video_id: 'bm_real_1', title: 'Gerçek Niş Videosu', view_count: 120000, like_count: 4200, duration: 40, duration_text: '0:40', format: 'short', channel_name: 'Rakip Kanal', score: 88 },
+        { video_id: 'bm_own_leak', title: 'Sızan Kendi Video', view_count: 85000, like_count: 2000, duration: 35, format: 'short', channel_name: '@test' },
       ],
-      total_fetched_videos: 0,
+      total_fetched_videos: 1,
       total_fetched_shorts: 1,
-      avg_views_sample: 99999,
-      avg_views_formatted: '100.0K',
+      avg_views_sample: 95000,
+      avg_views_formatted: '95.0K',
       is_live: true,
       fetched_at: Date.now(),
     })
-    expect(onlyExternal.some((p) => p.id === 'own_sh_1')).toBe(false)
-    expect(onlyExternal.map((p) => p.id)).toEqual(['ext_sh_1'])
+
+    expect(realProtos).toHaveLength(1)
+    expect(realProtos[0].id).toBe('bm_real_1')
+    expect(realProtos[0].categoryLabel).toBe('Dış Referans')
+    expect(realProtos[0].globalViewsFormatted).toBe('120.0K İzlenme')
+    expect(realProtos[0].likesFormatted).toBe('4.2K Beğeni')
+    expect(realProtos.some((p) => p.id === 'own_sh_1' || p.id === 'v_real_1' || p.id === 'bm_own_leak')).toBe(false)
   })
 
-  it('deriveGlobalViralPrototypes liveStats.shorts öğesinde published_text yokken sabit Kanal yerine gerçek kanal adını döndürmelidir', () => {
-    const protos = deriveGlobalViralPrototypes('Fallback Kanal', 'Bilim', 'https://youtube.com/@bilim', [], {
+  it('deriveGlobalViralPrototypes liveStats.shorts dolu olsa dahi boş dış benchmark ile kendi kanalını eklemez', () => {
+    const protos = deriveGlobalViralPrototypes('Bilim Akademi', 'Bilim', 'https://youtube.com/@bilim', [], {
       channel_id: 'chn_102',
       channel_name: 'Bilim Akademi',
       channel_url: 'https://youtube.com/@bilim',
@@ -243,40 +241,18 @@ describe('Zustand Channel Slice ve Akış Köprüsü Testleri', () => {
       subscribers_formatted: '25.0K',
       videos: [],
       shorts: [
-        {
-          id: 'sh_1',
-          type: 'short',
-          title: 'Kuantum Kısa Video',
-          url: 'https://www.youtube.com/shorts/sh_1',
-          view_count: 85000,
-          duration: 41,
-          channel_name: 'Kuantum Rehberi',
-          published_text: null,
-        },
-        {
-          id: 'sh_2',
-          type: 'short',
-          title: 'Kara Delik Shorts',
-          url: 'https://www.youtube.com/shorts/sh_2',
-          view_count: 42000,
-          duration: 35,
-          published_text: null,
-        },
+        { id: 'sh_1', type: 'short', title: 'Kendi Kısa Video', url: 'https://www.youtube.com/shorts/sh_1', view_count: 85000, duration: 41 },
       ],
+      niche_benchmarks: [],
       total_fetched_videos: 0,
-      total_fetched_shorts: 2,
-      avg_views_sample: 63500,
-      avg_views_formatted: '63.5K',
+      total_fetched_shorts: 1,
+      avg_views_sample: 85000,
+      avg_views_formatted: '85.0K',
       is_live: true,
       fetched_at: Date.now(),
     })
 
-    expect(protos).toHaveLength(2)
-    expect(protos[0].sourceChannelName).toBe('Kuantum Rehberi')
-    expect(protos[0].retentionBadge).toBe('Kuantum Rehberi')
-    expect(protos[1].sourceChannelName).toBe('Bilim Akademi')
-    expect(protos[1].retentionBadge).toBe('Bilim Akademi')
-    expect(protos.every((p) => p.sourceChannelName !== 'Kanal')).toBe(true)
+    expect(protos).toEqual([])
   })
 
   it('updateChannelSummary localStorage yerine PATCH /api/v1/channels/:id ile SQLite kalıcılığı sağlamalıdır', async () => {
@@ -340,5 +316,49 @@ describe('Zustand Channel Slice ve Akış Köprüsü Testleri', () => {
       { description: 'Yeni gerçek kanal açıklaması' }
     )
     expect(useFlowStore.getState().channels[0].description).toBe('Yeni gerçek kanal açıklaması')
+  })
+
+  it('loadChannels toplu /live-stats atmaz ve eşzamanlı fetchChannelLiveStats tek IPC isteği paylaşır', async () => {
+    const threeChannels: ChannelItem[] = [
+      mockChannels[0],
+      { ...mockChannels[0], id: 'chn_102', name: 'Kanal 2', channel_url: 'https://youtube.com/@k2' },
+      { ...mockChannels[0], id: 'chn_103', name: 'Kanal 3', channel_url: 'https://youtube.com/@k3' },
+    ]
+    mockClient.listChannels = vi.fn().mockResolvedValue({ status: 200, body: threeChannels })
+    const proxySpy = vi.fn()
+    mockClient.proxyRequest = proxySpy
+
+    await useFlowStore.getState().loadChannels()
+    expect(useFlowStore.getState().channels).toHaveLength(3)
+    expect(proxySpy).not.toHaveBeenCalled()
+
+    let resolveReq: ((val: { status: number; body: Record<string, unknown> }) => void) | undefined
+    proxySpy.mockImplementation(
+      () => new Promise((res) => { resolveReq = res }),
+    )
+    const p1 = useFlowStore.getState().fetchChannelLiveStats('chn_101')
+    const p2 = useFlowStore.getState().fetchChannelLiveStats('chn_101')
+    expect(proxySpy).toHaveBeenCalledTimes(1)
+
+    resolveReq?.({
+      status: 200,
+      body: {
+        live_data: {
+          channel_id: 'chn_101', channel_name: 'Yapay Zeka & Gelecek', channel_url: 'https://youtube.com/@ai_future',
+          avatar_url: null, description: '', subscribers: 1200, subscribers_formatted: '1.2K',
+          videos: [], shorts: [], total_fetched_videos: 0, total_fetched_shorts: 0,
+          avg_views_sample: 0, avg_views_formatted: '0', is_live: true, fetched_at: Date.now(),
+        },
+      },
+    })
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1?.subscribers_formatted).toBe('1.2K')
+    expect(r2?.subscribers_formatted).toBe('1.2K')
+
+    // finally temizliği sonrası yeni istek açılabilir
+    proxySpy.mockResolvedValueOnce({ status: 200, body: { live_data: { ...r1, subscribers_formatted: '1.3K' } } })
+    const r3 = await useFlowStore.getState().fetchChannelLiveStats('chn_101', true)
+    expect(proxySpy).toHaveBeenCalledTimes(2)
+    expect(r3?.subscribers_formatted).toBe('1.3K')
   })
 })

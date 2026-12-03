@@ -1,41 +1,37 @@
-import type { FC, MouseEvent as ReactMouseEvent } from 'react'
+import { memo, type FC, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { AppIcon } from '../../ui/AppIcon'
+import type { ChannelMediaAsset, ElevenLabsVoiceSettings, TtsMode } from '../channelTypes'
 import type { ChannelShortsTemplate, MediaZone, SubtitleStyleConfig, TemplateMode, TemplateSlotItem } from '../ChannelsScreen'
+import { StudioMediaPoolSelect } from './StudioMediaPoolSelect'
+import { StudioSceneControls } from './StudioSceneControls'
 import { StudioScriptTab } from './StudioScriptTab'
-import { StudioStyleStatsTabs } from './StudioStyleStatsTabs'
+import { StudioStatsTab } from './StudioStatsTab'
+import { StudioSubtitleEditor } from './StudioSubtitleEditor'
 import {
-  ACT_CYAN,
-  BORDER,
-  BOX,
-  BTN_SEC,
-  CARD,
-  CopyBtn,
-  INP,
-  LAYOUTS,
-  LBL,
-  MOTIONS,
-  SFX_OPTIONS,
-  SlotMediaPicker,
-  TRANSITIONS,
-  TR_SHORT,
-  TXT_MAIN,
-  isSlotFilled,
-  layoutOf,
-  type AudioMix,
-  type CompatibleViralIdea,
-  type StudioSharedCue,
+  BTN_PRI, BTN_SEC, CARD, CopyBtn, INP, LBL, TXT_MAIN, baseName, layoutOf,
+  type CompatibleViralIdea, type StudioSharedCue,
 } from './studioShared'
+
+export type StudioRailTab = 'script' | 'scene' | 'captions' | 'pool' | 'stats'
+
+const RAIL_ITEMS: readonly [StudioRailTab, string, 'edit' | 'film' | 'spark' | 'plus' | 'chart'][] = [
+  ['script', 'Senaryo', 'edit'],
+  ['scene', 'Sahne', 'film'],
+  ['captions', 'Altyazı', 'spark'],
+  ['pool', 'Havuz', 'plus'],
+  ['stats', 'Paket', 'chart'],
+]
 
 interface StudioSceneInspectorProps {
   panelWidth: number
-  activeLeftTab: 'script' | 'scenes' | 'style' | 'stats'
-  setActiveLeftTab: (tab: 'script' | 'scenes' | 'style' | 'stats') => void
+  activeLeftTab: StudioRailTab | null
+  setActiveLeftTab: (tab: StudioRailTab | null) => void
   onCloseLeftPanel: () => void
   onResizeStart: (e: ReactMouseEvent) => void
+  onResetLeftWidth?: () => void
   template: ChannelShortsTemplate
   channelName?: string
   voices: { voice_id: string; name: string }[]
-  availableTemplates?: ChannelShortsTemplate[]
   topic: string
   compatibleIdeas?: CompatibleViralIdea[]
   isScanningIdeas?: boolean
@@ -49,17 +45,14 @@ interface StudioSceneInspectorProps {
   cues: StudioSharedCue[]
   curSlot?: TemplateSlotItem
   safeSelectedIdx: number
-  activeIdx: number
   slotCountChoice: number
   setSlotCountChoice: (n: number) => void
   slotInstruction: string
   setSlotInstruction: (v: string) => void
   copiedSlotId: string | null
   subStyle: SubtitleStyleConfig
-  mix: AudioMix
   mode: TemplateMode
   hasOrigAudio: boolean
-  autoDuck: boolean
   wordCount: number
   speechRate: number
   isSpeechFast: boolean
@@ -71,363 +64,241 @@ interface StudioSceneInspectorProps {
   onScanIdeas?: (q: string) => void
   onAnalyze: (cnt?: number) => void
   onSynthesizeVoice?: () => void
+  onRefreshElevenLabsVoices?: () => Promise<void>
   onRegenerateSlot?: (idx: number, instruction?: string) => Promise<void>
-  onPickSlotMedia: (idx: number, zone: MediaZone) => void
-  onClearSlotMedia: (idx: number, zone: MediaZone) => void
+  onGenerateSlotImage?: (idx: number, prompt?: string, zone?: 'a' | 'b') => Promise<void>
+  isGeneratingSlotImage?: boolean
   onUpdate: (patch: Partial<ChannelShortsTemplate>) => void
-  onUpdateSubStyle: (patch: Partial<SubtitleStyleConfig>) => void
-  onSetMix: (patch: Partial<AudioMix>) => void
-  onPickBgm?: () => void
-  onAssignSfxAll?: () => void
-  onBindTemplate?: (tplId: string) => void
-  onSelectScene: (idx: number) => void
+  onSelectScene?: (idx: number) => void
   onUpdateSlot: (idx: number, patch: Partial<TemplateSlotItem>) => void
-  onSlotSubtitleChange: (idx: number, sub: string) => void
   onNarrationScriptChange: (txt: string) => void
   onCopyPrompt: (slotId: string, prompt: string) => void
-  onApplyTransitionAndEffectToAll: () => void
+  channelAssets?: ChannelMediaAsset[]
+  onAddPoolAsset?: (kind: 'broll_video' | 'broll_image' | 'bgm') => void
+  onPickSlotMedia?: (slotIdx: number, zone: MediaZone) => void
+  onFillEmptyScenes?: () => void
+  ttsMode?: TtsMode
+  ttsNotice?: string
+  onDistributeScript?: () => void
+  onAddScene?: () => void
+  onDeleteScene?: () => void
+  onMoveScene?: (dir: -1 | 1) => void
+  onStartPoolDrag?: (e: ReactPointerEvent, asset: ChannelMediaAsset) => void
+  consumeJustDragged?: () => boolean
+  isDeconstructing?: boolean
+  onDeconstructVideo?: () => void
+  onCommitSubtitleEdit?: (idx: number, text: string) => void
+  onUpdateSubStyle?: (patch: Partial<SubtitleStyleConfig>) => void
 }
 
-export const StudioSceneInspector: FC<StudioSceneInspectorProps> = (props) => {
+export const StudioSceneInspector: FC<StudioSceneInspectorProps> = memo((props) => {
   const {
-    panelWidth,
-    activeLeftTab,
-    setActiveLeftTab,
-    onCloseLeftPanel,
-    onResizeStart,
-    template,
-    topic,
-    compatibleIdeas,
-    isScanningIdeas,
-    isAnalyzing,
-    isSynthesizingVoice,
-    isRegeneratingSlot,
-    aiMode,
-    aiNotice,
-    duration,
-    slots,
-    cues,
-    curSlot,
-    safeSelectedIdx,
-    activeIdx,
-    slotCountChoice,
-    setSlotCountChoice,
-    slotInstruction,
-    setSlotInstruction,
-    copiedSlotId,
-    hasOrigAudio,
-    channelName,
-    onTopicChange,
-    onScanIdeas,
-    onAnalyze,
-    onSynthesizeVoice,
-    onRegenerateSlot,
-    onPickSlotMedia,
-    onClearSlotMedia,
-    onSelectScene,
-    onUpdateSlot,
-    onSlotSubtitleChange,
-    onNarrationScriptChange,
-    onCopyPrompt,
-    onApplyTransitionAndEffectToAll,
+    panelWidth, activeLeftTab, setActiveLeftTab, onCloseLeftPanel, onResizeStart,
+    template, duration, slots, cues, curSlot, safeSelectedIdx,
+    aiMode, aiNotice, onUpdateSlot,
   } = props
+  const poolMedia = (props.channelAssets || []).filter((a) => a.asset_kind === 'broll_video' || a.asset_kind === 'broll_image')
+  const hasBrollPool = poolMedia.length > 0
+  const hasEmptySlots = slots.some((s) => !s.media_path || (layoutOf(s) === 'split_vertical' && !s.media_path_b))
+  const drawerLabel = RAIL_ITEMS.find(([id]) => id === activeLeftTab)?.[1] || ''
 
   return (
-    <aside style={{ width: `${panelWidth}px` }} className="relative shrink-0 border-r border-[#E2E8F0] p-4 space-y-4 bg-[#F7F9FC] overflow-y-auto select-none scrollbar-thin">
-      <div onMouseDown={onResizeStart} className="absolute top-0 right-0 bottom-0 w-2 cursor-col-resize hover:bg-[#0A192F]/20 transition-colors z-20 flex items-center justify-center">
-        <span className="w-0.5 h-6 rounded-full bg-[#CBD5E1]" />
-      </div>
+    <div className="flex shrink-0 min-h-0 select-none">
+      <nav data-testid="studio-icon-rail" aria-label="Stüdyo Araç Çubuğu" className="st-rail">
+        {RAIL_ITEMS.map(([id, label, icon]) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={activeLeftTab === id}
+            onClick={() => setActiveLeftTab(activeLeftTab === id ? null : id)}
+            className={`st-rail-btn ${activeLeftTab === id ? 'st-rail-on' : ''}`}
+          >
+            <AppIcon name={icon} className="w-4 h-4" />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
 
-      <div className="flex items-center gap-1.5">
-        <div className={`flex-1 p-1 rounded-xl bg-white ${BORDER} grid grid-cols-4 gap-1`}>
-          {([
-            ['script', '1. Senaryo'],
-            ['scenes', '2. Sahne & FX'],
-            ['style', '3. Altyazı & Ses'],
-            ['stats', '4. Ritim & İndir'],
-          ] as const).map(([t, lbl]) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => setActiveLeftTab(t)}
-              className={`py-1.5 px-1 rounded-lg text-[11px] font-medium cursor-pointer text-center truncate ${
-                activeLeftTab === t ? 'bg-[#0A192F] text-white shadow-2xs font-semibold' : 'text-slate-600 hover:text-[#07090E]'
-              }`}
-            >
-              {lbl}
-            </button>
-          ))}
-        </div>
-        <button type="button" onClick={onCloseLeftPanel} className={`w-7 h-7 rounded-lg ${BORDER} bg-white flex items-center justify-center text-slate-500 hover:text-[#0A192F] cursor-pointer shrink-0`} title="Gizle" aria-label="Gizle">
-          <AppIcon name="left" className="w-3 h-3" />
-        </button>
-      </div>
-
-      {aiMode && (
-        <div
-          className={`p-2 rounded-xl border text-[11px] flex items-center justify-between ${
-            aiMode === 'llm'
-              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700'
-              : aiMode === 'llm_failed'
-              ? 'border-red-500/30 bg-red-500/10 text-red-700'
-              : 'border-amber-500/30 bg-amber-500/10 text-amber-700'
-          }`}
+      {activeLeftTab && (
+        <aside
+          data-testid="studio-focus-drawer"
+          style={{ width: `${panelWidth}px`, maxWidth: '64vw' }}
+          className="st-drawer scrollbar-thin"
         >
-          <div className="flex items-center gap-1.5 min-w-0">
-            <AppIcon name={aiMode === 'llm' ? 'check' : 'bolt'} className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">{aiNotice || (aiMode === 'llm' ? 'AI motoru ile üretildi' : 'Yapay zeka bağlı değil, taslak üretildi')}</span>
-          </div>
-          <span className="text-[9px] font-mono font-bold uppercase shrink-0 px-1 rounded bg-[#0A192F]/10 text-[#0A192F]">
-            {aiMode === 'llm' ? 'AI' : aiMode === 'llm_failed' ? 'HATA' : 'TASLAK'}
-          </span>
-        </div>
-      )}
+          <div
+            data-testid="studio-left-resizer"
+            onMouseDown={onResizeStart}
+            onDoubleClick={props.onResetLeftWidth}
+            title="Genişlet / Daralt (Çift tıkla: Sıfırla)"
+            className="st-rcol"
+          />
 
-      {activeLeftTab === 'script' && (
-        <StudioScriptTab
-          template={template}
-          channelName={channelName}
-          topic={topic}
-          compatibleIdeas={compatibleIdeas}
-          isScanningIdeas={isScanningIdeas}
-          isAnalyzing={isAnalyzing}
-          isSynthesizingVoice={isSynthesizingVoice}
-          duration={duration}
-          slots={slots}
-          hasOrigAudio={hasOrigAudio}
-          slotCountChoice={slotCountChoice}
-          setSlotCountChoice={setSlotCountChoice}
-          onTopicChange={onTopicChange}
-          onScanIdeas={onScanIdeas}
-          onAnalyze={onAnalyze}
-          onSynthesizeVoice={onSynthesizeVoice}
-          onNarrationScriptChange={onNarrationScriptChange}
-        />
-      )}
-
-      {activeLeftTab === 'scenes' && (
-        <div className="space-y-3">
-          <div className={`${CARD} space-y-2`}>
-            <div className="flex items-center justify-between">
-              <span className={LBL}>Sahne, Kesim & Geçiş Seçici</span>
-              <span className="text-[10px] font-mono text-[#0A192F] font-bold">{slots.length} Sahne</span>
-            </div>
-            <div className="grid grid-cols-4 gap-1.5">
-              {slots.map((s, idx) => {
-                const isSel = safeSelectedIdx === idx
-                const isCur = activeIdx === idx
-                const segDur = Math.max(0.5, Number((s.end_sec - s.start_sec).toFixed(1)))
-                const trBadge = TR_SHORT[s.transition || 'crossfade'] || 'FADE'
-                return (
-                  <button
-                    key={s.slot_id || idx}
-                    type="button"
-                    onClick={() => onSelectScene(idx)}
-                    className={`p-1.5 rounded-xl border text-left font-mono cursor-pointer relative flex flex-col justify-between transition-all ${
-                      isSel
-                        ? ACT_CYAN
-                        : isCur
-                        ? `${BORDER} bg-[#EEF2F6] text-[#07090E]`
-                        : `${BORDER} bg-[#F7F9FC] text-slate-600 hover:border-[#0A192F]`
-                    }`}
-                  >
-                    <div className="flex items-center justify-between w-full text-[11px] font-bold">
-                      <span>#{idx + 1}</span>
-                      {isSlotFilled(s) ? <span className="w-2 h-2 rounded-full bg-emerald-500" /> : <span className="text-[9px] opacity-70">{segDur}s</span>}
-                    </div>
-                    <div className="flex items-center justify-between w-full text-[8px] mt-1 opacity-80">
-                      <span className="px-1 rounded bg-[#0A192F]/10 text-[#0A192F]">{trBadge}</span>
-                      <span>{segDur}s</span>
-                    </div>
-                  </button>
-                )
-              })}
-            </div>
+          <div className="st-dhdr">
+            <span className="text-xs font-bold text-[#07090E]">{drawerLabel}</span>
+            <button type="button" onClick={onCloseLeftPanel} className="st-ico-btn" title="Gizle" aria-label="Gizle">
+              <AppIcon name="left" className="w-3 h-3" />
+            </button>
           </div>
 
-          {curSlot && (
-            <div className={`${CARD} space-y-3`}>
-              <div className="flex items-center justify-between border-b pb-2 border-[#E2E8F0]">
-                <div>
-                  <h3 className={`text-sm font-bold ${TXT_MAIN}`}>{curSlot.label}</h3>
-                  <span className="text-[10px] font-mono text-slate-500">{curSlot.start_sec}s - {curSlot.end_sec}s ({Math.max(0.5, Number((curSlot.end_sec - curSlot.start_sec).toFixed(1)))}s)</span>
-                </div>
-                <div className="flex items-center gap-1">
-                  <button type="button" disabled={safeSelectedIdx <= 0} onClick={() => onSelectScene(safeSelectedIdx - 1)} className={`${BTN_SEC} px-2 py-1 text-[11px] disabled:opacity-30`}>← Önceki</button>
-                  <button type="button" disabled={safeSelectedIdx >= slots.length - 1} onClick={() => onSelectScene(safeSelectedIdx + 1)} className={`${BTN_SEC} px-2 py-1 text-[11px] disabled:opacity-30`}>Sonraki →</button>
-                </div>
+          {aiMode && (
+            <div className={`st-ai-bar st-row ${aiMode === 'llm' ? 'st-ok' : aiMode === 'llm_failed' ? 'st-err' : 'st-warn'}`}>
+              <div className="st-row-sm min-w-0">
+                <AppIcon name={aiMode === 'llm' ? 'check' : 'bolt'} className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{aiNotice || (aiMode === 'llm' ? 'AI motoru ile üretildi' : 'Yapay zeka bağlı değil, taslak üretildi')}</span>
               </div>
-
-              <div className="space-y-2.5">
-                <SlotMediaPicker
-                  title={layoutOf(curSlot) === 'split_vertical' ? 'Üst Medya (Zıtlık A)' : 'Sahne Medyası'}
-                  type={curSlot.media_type}
-                  path={curSlot.media_path}
-                  label={curSlot.label}
-                  fitMode={curSlot.fitMode}
-                  onFit={() => onUpdateSlot(safeSelectedIdx, { fitMode: curSlot.fitMode === 'contain' ? 'cover' : 'contain' })}
-                  onPick={() => onPickSlotMedia(safeSelectedIdx, 'a')}
-                  onClear={() => onClearSlotMedia(safeSelectedIdx, 'a')}
-                />
-                {layoutOf(curSlot) === 'split_vertical' && (
-                  <SlotMediaPicker
-                    title="Alt Medya (Zıtlık B)"
-                    type={curSlot.media_type_b ?? 'image'}
-                    path={curSlot.media_path_b}
-                    label={curSlot.label}
-                    onPick={() => onPickSlotMedia(safeSelectedIdx, 'b')}
-                    onClear={() => onClearSlotMedia(safeSelectedIdx, 'b')}
-                  />
-                )}
-                <div className="space-y-1">
-                  <span className={LBL}>Kadraj Düzeni (Bölünmüş Ekran / Tam)</span>
-                  <div className="grid grid-cols-3 gap-1">
-                    {LAYOUTS.map(([val, label]) => (
-                      <button
-                        key={val}
-                        type="button"
-                        onClick={() => onUpdateSlot(safeSelectedIdx, { layout: val })}
-                        className={`py-1.5 px-2 rounded-xl border text-xs cursor-pointer text-left truncate ${
-                          layoutOf(curSlot) === val ? ACT_CYAN : 'border-[#E2E8F0] text-slate-600'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              <div className="space-y-2 pt-2 border-t border-[#E2E8F0]">
-                <div className="space-y-1">
-                  <label className={LBL}>Sahne Altyazısı</label>
-                  <input
-                    type="text"
-                    value={curSlot.subtitle ?? cues[safeSelectedIdx]?.text ?? ''}
-                    onChange={(e) => onSlotSubtitleChange(safeSelectedIdx, e.target.value)}
-                    placeholder="Sahne altyazı metni..."
-                    className={`${INP} py-2 px-3 text-xs`}
-                  />
-                </div>
-
-                {onRegenerateSlot && (
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      value={slotInstruction}
-                      onChange={(e) => setSlotInstruction(e.target.value)}
-                      placeholder="Sahne revize notu (opsiyonel)..."
-                      className={`${INP} flex-1 py-1.5 px-2.5 text-xs`}
-                    />
-                    <button
-                      type="button"
-                      disabled={Boolean(isRegeneratingSlot)}
-                      onClick={() => void onRegenerateSlot(safeSelectedIdx, slotInstruction.trim())}
-                      className={`${BTN_SEC} shrink-0 px-2.5 py-1.5 text-xs text-[#0A192F] border-[#0A192F]/30 hover:bg-[#0A192F]/5`}
-                    >
-                      <AppIcon name="spark" className="w-3.5 h-3.5" />
-                      <span>{isRegeneratingSlot ? 'Yenileniyor...' : 'AI ile Yeniden Üret'}</span>
-                    </button>
-                  </div>
-                )}
-
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className={LBL}>AI Görsel / Video Promptu</span>
-                    <CopyBtn id={curSlot.slot_id} text={curSlot.prompt || ''} copied={copiedSlotId === curSlot.slot_id} onCopy={onCopyPrompt} />
-                  </div>
-                  <textarea
-                    rows={3}
-                    value={curSlot.prompt || ''}
-                    onChange={(e) => onUpdateSlot(safeSelectedIdx, { prompt: e.target.value })}
-                    placeholder="AI görsel prompt..."
-                    className={`${INP} resize-y text-xs font-mono p-2`}
-                  />
-                </div>
-
-                <div className={`${BOX} p-2 text-[11px] leading-relaxed text-[#334155]`}>
-                  <span className="font-mono text-[9px] uppercase text-slate-400 block">Reji & Kamera Direktifi</span>
-                  {curSlot.directive || '9:16 sinematik dikey kompozisyon.'}
-                </div>
-              </div>
-
-              <div className={`${BOX} space-y-2`}>
-                <div className="flex items-center justify-between">
-                  <span className={LBL}>Geçiş, Kamera Efekti & Orijinal Ses</span>
-                  <button type="button" onClick={onApplyTransitionAndEffectToAll} className="text-[10px] font-mono font-semibold text-[#0A192F] hover:underline cursor-pointer">
-                    Tüm Sahnelere Uygula
-                  </button>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[10px] font-mono text-slate-500 block">Geçiş Efekti</span>
-                    <select aria-label="Geçiş Efekti" value={curSlot.transition || 'crossfade'} onChange={(e) => onUpdateSlot(safeSelectedIdx, { transition: e.target.value as TemplateSlotItem['transition'] })} className={INP}>
-                      {TRANSITIONS.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
-                    </select>
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[10px] font-mono text-slate-500 block">Kamera Hareketi</span>
-                    <select aria-label="Kamera Hareketi" value={curSlot.motionEffect || 'zoom_in'} onChange={(e) => onUpdateSlot(safeSelectedIdx, { motionEffect: e.target.value as TemplateSlotItem['motionEffect'] })} className={INP}>
-                      {MOTIONS.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
-                    </select>
-                  </label>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[10px] font-mono text-slate-500 block">Geçiş SFX</span>
-                    <select aria-label="Geçiş SFX" value={curSlot.sfx || 'none'} onChange={(e) => onUpdateSlot(safeSelectedIdx, { sfx: e.target.value as TemplateSlotItem['sfx'] })} className={INP}>
-                      {SFX_OPTIONS.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
-                    </select>
-                  </label>
-                  {curSlot.media_type === 'video' && curSlot.media_path && (
-                    <label className="space-y-1">
-                      <span className="text-[10px] font-mono text-slate-500 block">Başlangıç Kırpma (sn)</span>
-                      <input type="number" min={0} step={0.5} value={curSlot.mediaOffsetSec ?? 0} onChange={(e) => onUpdateSlot(safeSelectedIdx, { mediaOffsetSec: Math.max(0, Number(e.target.value) || 0) })} className={INP} />
-                    </label>
-                  )}
-                </div>
-                <label className="flex items-center gap-2 pt-0.5 cursor-pointer text-xs select-none text-slate-600">
-                  <input type="checkbox" checked={curSlot.keepTemplateAudio ?? true} onChange={(e) => onUpdateSlot(safeSelectedIdx, { keepTemplateAudio: e.target.checked })} className="rounded" />
-                  <span>Orijinal Sesi Koru (Şablon ses/SFX izi)</span>
-                </label>
-              </div>
+              <span className="st-ai-tag">{aiMode === 'llm' ? 'AI' : aiMode === 'llm_failed' ? 'HATA' : 'TASLAK'}</span>
             </div>
           )}
-        </div>
-      )}
 
-      {(activeLeftTab === 'style' || activeLeftTab === 'stats') && (
-        <StudioStyleStatsTabs
-          activeTab={activeLeftTab}
-          template={template}
-          channelName={channelName}
-          voices={props.voices}
-          availableTemplates={props.availableTemplates}
-          duration={duration}
-          slots={slots}
-          cues={cues}
-          subStyle={props.subStyle}
-          mix={props.mix}
-          mode={props.mode}
-          hasOrigAudio={hasOrigAudio}
-          autoDuck={props.autoDuck}
-          isSynthesizingVoice={isSynthesizingVoice}
-          wordCount={props.wordCount}
-          speechRate={props.speechRate}
-          isSpeechFast={props.isSpeechFast}
-          speechRateLabel={props.speechRateLabel}
-          mediaReadyPercent={props.mediaReadyPercent}
-          filledSlotsCount={props.filledSlotsCount}
-          isAudioReady={props.isAudioReady}
-          onUpdate={props.onUpdate}
-          onUpdateSubStyle={props.onUpdateSubStyle}
-          onSetMix={props.onSetMix}
-          onSynthesizeVoice={onSynthesizeVoice}
-          onPickBgm={props.onPickBgm}
-          onAssignSfxAll={props.onAssignSfxAll}
-          onBindTemplate={props.onBindTemplate}
-        />
+          {activeLeftTab === 'script' && (
+            <StudioScriptTab
+              template={template} channelName={props.channelName} voices={props.voices} topic={props.topic}
+              compatibleIdeas={props.compatibleIdeas} isScanningIdeas={props.isScanningIdeas} isAnalyzing={props.isAnalyzing}
+              isSynthesizingVoice={props.isSynthesizingVoice} slotCountChoice={props.slotCountChoice} setSlotCountChoice={props.setSlotCountChoice}
+              onTopicChange={props.onTopicChange} onScanIdeas={props.onScanIdeas} onAnalyze={props.onAnalyze}
+              onSynthesizeVoice={props.onSynthesizeVoice} onRefreshElevenLabsVoices={props.onRefreshElevenLabsVoices}
+              onVoiceChange={(voiceId) => props.onUpdate({ voiceId })}
+              onVoiceSettingsChange={(voiceSettings: ElevenLabsVoiceSettings) => props.onUpdate({ voiceSettings })}
+              onNarrationScriptChange={props.onNarrationScriptChange} onDistributeScript={props.onDistributeScript}
+              ttsMode={props.ttsMode} ttsNotice={props.ttsNotice}
+            />
+          )}
+
+          {activeLeftTab === 'scene' && curSlot && (
+            <div className={`${CARD} space-y-2.5 flex flex-col`}>
+              <div className="st-row gap-1 border-b pb-1.5 border-[#E2E8F0]">
+                <div className="st-row-sm min-w-0">
+                  {!curSlot.label.startsWith('#') && <span className="st-dna-pill shrink-0">#{safeSelectedIdx + 1}</span>}
+                  <h3 className={`text-xs font-bold truncate ${TXT_MAIN}`}>{curSlot.label}</h3>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {props.onAddScene && (
+                    <button type="button" onClick={props.onAddScene} className="st-pop-btn px-1.5" title="Sonrasına Sahne Ekle" aria-label="Sahne Ekle">+</button>
+                  )}
+                  {props.onMoveScene && (
+                    <>
+                      <button type="button" disabled={safeSelectedIdx <= 0} onClick={() => props.onMoveScene?.(-1)} className="st-pop-btn px-1.5" title="Yukarı Taşı" aria-label="Yukarı Taşı">↑</button>
+                      <button type="button" disabled={safeSelectedIdx >= slots.length - 1} onClick={() => props.onMoveScene?.(1)} className="st-pop-btn px-1.5" title="Aşağı Taşı" aria-label="Aşağı Taşı">↓</button>
+                    </>
+                  )}
+                  {props.onDeleteScene && (
+                    <button type="button" disabled={slots.length <= 1} onClick={props.onDeleteScene} className={`${BTN_SEC} px-1.5 py-0.5 text-[10px] text-rose-600`} title="Sahneyi Sil">Sil</button>
+                  )}
+                </div>
+              </div>
+              {props.onRegenerateSlot && (
+                <div className="st-row-sm">
+                  <input type="text" value={props.slotInstruction} onChange={(e) => props.setSlotInstruction(e.target.value)} placeholder="Sahne revize notu..." className={`${INP} flex-1 py-1 px-2 text-[11px]`} />
+                  <button type="button" disabled={Boolean(props.isRegeneratingSlot)} onClick={() => void props.onRegenerateSlot?.(safeSelectedIdx, props.slotInstruction.trim())} className={`${BTN_SEC} shrink-0 px-2 py-1 text-[10px]`}>
+                    <AppIcon name="spark" className="w-3 h-3 text-[#0A192F]" />
+                    <span>{props.isRegeneratingSlot ? '...' : 'AI ile Yeniden Üret'}</span>
+                  </button>
+                </div>
+              )}
+              <div className="space-y-1.5">
+                <div className="st-row gap-1.5">
+                  <span className={LBL}>AI Görsel Prompt</span>
+                  <div className="st-row-sm">
+                    {props.onGenerateSlotImage && (
+                      <button type="button" disabled={Boolean(props.isGeneratingSlotImage)} onClick={() => void props.onGenerateSlotImage?.(safeSelectedIdx, curSlot.prompt || '', 'a')} className={`${BTN_SEC} px-2 py-0.5 text-[10px] font-semibold`}>
+                        <span aria-hidden="true">✦</span><span>{props.isGeneratingSlotImage ? 'Üretiliyor...' : 'AI Görsel Üret'}</span>
+                      </button>
+                    )}
+                    <CopyBtn id={curSlot.slot_id} text={curSlot.prompt || ''} copied={props.copiedSlotId === curSlot.slot_id} onCopy={props.onCopyPrompt} />
+                  </div>
+                </div>
+                <textarea rows={4} value={curSlot.prompt || ''} onChange={(e) => onUpdateSlot(safeSelectedIdx, { prompt: e.target.value })} placeholder="AI görsel prompt..." className={`${INP} resize-y text-[11px] font-mono p-2`} />
+              </div>
+              <StudioSceneControls
+                slot={curSlot}
+                slotIdx={safeSelectedIdx}
+                channelId={template.channelId}
+                templateId={template.id}
+                durationSec={duration}
+                sourceFilePath={template.filePath}
+                isDeconstructing={props.isDeconstructing}
+                onDeconstructVideo={props.onDeconstructVideo}
+                onUpdateSlot={onUpdateSlot}
+                onReplaceTemplate={props.onUpdate}
+                onCommitSubtitleEdit={props.onCommitSubtitleEdit}
+              />
+            </div>
+          )}
+
+          {activeLeftTab === 'captions' && (
+            <div className={`${CARD} space-y-2.5 flex flex-col`}>
+              <StudioSubtitleEditor
+                subStyle={props.subStyle}
+                onUpdateSubStyle={props.onUpdateSubStyle ?? ((patch) => props.onUpdate({ subtitleStyle: { ...props.subStyle, ...patch } }))}
+                slots={slots}
+                cues={cues}
+                safeSelectedIdx={safeSelectedIdx}
+                sourceFilePath={template.filePath}
+                isDeconstructing={props.isDeconstructing}
+                onDeconstructVideo={props.onDeconstructVideo}
+                onSelectScene={props.onSelectScene}
+                onCommitSubtitleEdit={props.onCommitSubtitleEdit}
+              />
+            </div>
+          )}
+
+          {activeLeftTab === 'pool' && (
+            <div className={`${CARD} space-y-2.5 flex flex-col`}>
+              <div className="st-row gap-1.5">
+                <span className={LBL}>Kanal Medya Havuzu</span>
+                <span className="text-[10px] font-mono font-semibold text-[#0A192F] truncate">{curSlot?.label || `Sahne #${safeSelectedIdx + 1}`}</span>
+              </div>
+              <StudioMediaPoolSelect
+                assets={props.channelAssets} kinds={['broll_video', 'broll_image']} placeholder="Aktif Sahneye Ata"
+                onAddPoolAsset={props.onAddPoolAsset}
+                onSelectAsset={(a) => onUpdateSlot(safeSelectedIdx, { media_path: a.file_path, media_type: a.asset_kind === 'broll_video' ? 'video' : 'image' })}
+              />
+              <div className="st-row-sm">
+                {props.onFillEmptyScenes && (
+                  <button type="button" disabled={!hasBrollPool || !hasEmptySlots} onClick={props.onFillEmptyScenes} className={`flex-1 ${BTN_PRI} py-1.5 text-[11px] font-bold`}>
+                    Boş Sahneleri Doldur
+                  </button>
+                )}
+                {props.onPickSlotMedia && (
+                  <button type="button" onClick={() => props.onPickSlotMedia?.(safeSelectedIdx, 'a')} className={`${BTN_SEC} py-1.5 text-[11px]`}>
+                    Dosyadan Seç
+                  </button>
+                )}
+              </div>
+              {poolMedia.length > 0 && (
+                <div className="space-y-1 max-h-60 overflow-y-auto pt-1">
+                  {poolMedia.map((a) => (
+                    <button
+                      key={a.id}
+                      type="button"
+                      data-testid={`pool-assign-${a.id}`}
+                      onPointerDown={(e) => props.onStartPoolDrag?.(e, a)}
+                      onClick={() => {
+                        if (props.consumeJustDragged?.()) return
+                        onUpdateSlot(safeSelectedIdx, { media_path: a.file_path, media_type: a.asset_kind === 'broll_video' ? 'video' : 'image' })
+                      }}
+                      className="st-box st-pool-row st-row"
+                    >
+                      <span className="text-[11px] truncate text-[#07090E]">{a.label || baseName(a.file_path)}</span>
+                      <span className="text-[9px] font-mono text-[#0A192F] shrink-0">{a.asset_kind === 'broll_video' ? 'VİDEO' : 'GÖRSEL'} → Ata</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeLeftTab === 'stats' && (
+            <StudioStatsTab
+              template={template} channelName={props.channelName} duration={duration} slots={slots} cues={cues}
+              subStyle={props.subStyle} mode={props.mode} wordCount={props.wordCount} speechRate={props.speechRate}
+              isSpeechFast={props.isSpeechFast} speechRateLabel={props.speechRateLabel}
+              mediaReadyPercent={props.mediaReadyPercent} filledSlotsCount={props.filledSlotsCount}
+              isAudioReady={props.isAudioReady} onUpdate={props.onUpdate}
+            />
+          )}
+        </aside>
       )}
-    </aside>
+    </div>
   )
-}
+})

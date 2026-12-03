@@ -9,8 +9,10 @@
  * köprüsü üzerinden Rust katmanına yönlendirilir.
  */
 
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { secureInvoke, validateProxyRoute } from './securityGuard'
 import type {
+  DiscoveryFilterOpts,
   DiscoveryItem,
   ScriptScene,
   ScriptClaim,
@@ -21,6 +23,7 @@ import type {
   ChannelCreatePayload,
   ChannelDeleteResponse,
 } from '../store/flowTypes'
+import type { OriginalPrototypePayload, OriginalPrototypeResult } from '../components/channels/channelTypes'
 
 export type { ChannelItem, ChannelCreatePayload, ChannelDeleteResponse }
 
@@ -112,8 +115,77 @@ export interface DiagnosticsResponseData {
   size_bytes: number
 }
 
+export type AssistantDetailLevel = 'concise' | 'detailed'
+export type AssistantModelMode = 'auto' | 'fast' | 'deep' | 'groq' | 'local'
+
+export interface AssistantChatPayload {
+  message: string
+  history: { role: 'ai' | 'user'; text: string }[]
+  active_view: string
+  channel_id?: string | null
+  current_topic?: string | null
+  current_step?: string | null
+  detail_level: AssistantDetailLevel
+  model_mode?: AssistantModelMode
+}
+
+export interface AssistantChatResponseData {
+  reply?: string
+  provider?: string
+  routed_mode?: string
+  followups?: string[]
+}
+
+export interface ChannelStyleDnaPayload {
+  subtitle_style: {
+    font: 'impact' | 'sans' | 'serif' | 'mono' | 'pop'
+    size: 'sm' | 'md' | 'lg' | 'xl'
+    color: string
+    yPct: number
+    bgMode: 'box' | 'outline'
+    words_per_cue: number
+    active_color: string
+    uppercase: boolean
+    outline_px: number
+    bg_alpha: number
+    mask_source_caption: boolean
+    mask_mode?: string
+    mask_x_pct?: number | null
+    mask_w_pct?: number | null
+    mask_y_pct?: number | null
+    mask_height_pct?: number | null
+  }
+  dominant_transition?: string
+  transition_sequence?: string[]
+  avg_cut_sec?: number
+  sfx_pattern?: string[]
+  pacing_label?: string
+}
+
+export function saveChannelStyleDna(
+  channelId: string,
+  dnaPayload: ChannelStyleDnaPayload,
+): Promise<ProxyResponse<unknown>> {
+  return getIpcClient().proxyRequest(
+    'POST',
+    `/api/v1/channels/${encodeURIComponent(channelId)}/style-dna`,
+    dnaPayload,
+  )
+}
+
+export function createOriginalFromPrototype(
+  channelId: string,
+  payload: OriginalPrototypePayload,
+): Promise<ProxyResponse<OriginalPrototypeResult>> {
+  return getIpcClient().proxyRequest(
+    'POST',
+    `/api/v1/channels/${encodeURIComponent(channelId)}/prototypes/create-original`,
+    payload,
+  ) as Promise<ProxyResponse<OriginalPrototypeResult>>
+}
+
 export interface FlowIpcClient {
-  runDiscovery(topic: string, channelId?: string | null): Promise<ProxyResponse<DiscoveryResponseData>>
+  runDiscovery(topic: string, channelId?: string | null, opts?: DiscoveryFilterOpts): Promise<ProxyResponse<DiscoveryResponseData>>
   generateScript(
     ideaId: string,
     topic: string,
@@ -157,12 +229,15 @@ export interface ChannelIpcClient {
  * Sıfır Mock Kuralı: Tarayıcı mock işleyicileri kaldırılmış olup tüm çağrılar Tauri invoke köprüsünden geçer.
  */
 export const tauriIpcClient: FlowIpcClient & ChannelIpcClient = {
-  runDiscovery(topic, channelId) {
+  runDiscovery(topic, channelId, opts) {
     return tauriIpcClient.proxyRequest('POST', '/api/v1/discovery/run', {
       topic,
       max_results: 20,
       score_threshold: 30.0,
       ...(channelId ? { channel_id: channelId } : {}),
+      ...(opts?.min_views !== undefined ? { min_views: opts.min_views } : {}),
+      ...(opts?.min_likes !== undefined ? { min_likes: opts.min_likes } : {}),
+      ...(opts?.shorts_only !== undefined ? { shorts_only: opts.shorts_only } : {}),
     }) as Promise<ProxyResponse<DiscoveryResponseData>>
   },
   generateScript(idea_id, topic, title, channelId) {
@@ -260,6 +335,38 @@ export async function openExternalUrl(url: string): Promise<void> {
     return
   }
   window.open(clean, '_blank', 'noopener,noreferrer')
+}
+
+export interface NativeFileDropEvent {
+  type: 'enter' | 'over' | 'drop' | 'leave'
+  paths: string[]
+  x: number
+  y: number
+}
+
+/**
+ * İşletim sisteminden gelen yerel dosya sürükle-bırak olaylarını Tauri penceresi üzerinden dinler.
+ */
+export async function listenNativeFileDrop(handler: (ev: NativeFileDropEvent) => void): Promise<() => void> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return () => {}
+  try {
+    return await getCurrentWindow().onDragDropEvent((event) => {
+      const p = event.payload
+      const scale = window.devicePixelRatio || 1
+      if (p.type === 'leave') {
+        handler({ type: 'leave', paths: [], x: 0, y: 0 })
+        return
+      }
+      handler({
+        type: p.type,
+        paths: 'paths' in p ? p.paths : [],
+        x: p.position.x / scale,
+        y: p.position.y / scale,
+      })
+    })
+  } catch {
+    return () => {}
+  }
 }
 
 let activeIpcClient: FlowIpcClient = tauriIpcClient

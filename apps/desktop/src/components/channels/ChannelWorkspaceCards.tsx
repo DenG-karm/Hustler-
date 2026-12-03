@@ -9,16 +9,12 @@ import {
   BADGE_BLUE,
   BADGE_CYAN,
   BG_ACT,
-  BG_CARD,
   BTN_DARK,
   BTN_PAGE,
-  B_BOX,
   B_SEP,
-  CARD_916,
   CARD_CLS,
   INP_CLS,
   PAGE_SZ,
-  TAB_BLUE,
   TXT_MAIN,
   openExternalWithToast,
   type ChannelShortsTemplate,
@@ -32,7 +28,7 @@ export const Pager: FC<{ page: number; total: number; count: number; onPrev: () 
   onNext,
 }) =>
   total > 1 ? (
-    <div className={`flex items-center justify-between pt-2 border-t ${B_SEP} text-xs font-mono text-zinc-500`}>
+    <div className="ch-pager">
       <span>Sayfa {page} / {total} ({count})</span>
       <div className="flex items-center gap-1">
         <button type="button" disabled={page <= 1} onClick={onPrev} className={BTN_PAGE}>← Önceki</button>
@@ -40,6 +36,29 @@ export const Pager: FC<{ page: number; total: number; count: number; onPrev: () 
       </div>
     </div>
   ) : null
+
+const CloneTplBtn: FC<{ url?: string; cloningUrl?: string | null; onClick: () => void; label?: string; testId?: string }> = ({
+  url,
+  cloningUrl,
+  onClick,
+  label = 'Şablon Çıkart',
+  testId,
+}) => {
+  const busyAny = Boolean(cloningUrl)
+  const busyThis = Boolean(cloningUrl && url && cloningUrl === url.trim())
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      disabled={busyAny}
+      onClick={onClick}
+      className="ch-clone-btn"
+    >
+      {busyThis && <AppIcon name="spin" className="w-2.5 h-2.5 animate-spin" />}
+      <span>{busyThis ? 'Çıkarılıyor...' : label}</span>
+    </button>
+  )
+}
 
 export const VideoPerformanceTable: FC<{
   title: string
@@ -52,8 +71,9 @@ export const VideoPerformanceTable: FC<{
   emptyMessage: string
   undatedCount?: number
   timeCategory?: '1_month' | '1_year' | 'all'
+  cloningUrl?: string | null
   onCloneAsTemplate?: (video: RealVideoItem) => void
-}> = ({ title, subtitle, countLabel, badgeText, badgeColor, videos, isLoading, emptyMessage, undatedCount, timeCategory, onCloneAsTemplate }) => {
+}> = ({ title, subtitle, countLabel, badgeText, badgeColor, videos, isLoading, emptyMessage, undatedCount, timeCategory, cloningUrl, onCloneAsTemplate }) => {
   const [sort, setSort] = useState<'top' | 'recent' | 'outliers'>('top')
   const [q, setQ] = useState('')
   const [page, setPage] = useState(1)
@@ -75,34 +95,34 @@ export const VideoPerformanceTable: FC<{
 
   return (
     <div className={`${CARD_CLS} space-y-3`}>
-      <div className={`flex items-center justify-between pb-2.5 border-b ${B_SEP}`}>
+      <div className="ch-hd pb-2.5">
         <div className="flex items-center gap-2">
-          <div className={`w-7 h-7 rounded-lg flex items-center justify-center ${bCls}`}><AppIcon name={isBlue ? 'film' : 'bolt'} className="w-4 h-4" /></div>
+          <div className={`ch-tbl-ico ${bCls}`}><AppIcon name={isBlue ? 'film' : 'bolt'} className="w-4 h-4" /></div>
           <div><h3 className={`text-sm font-bold ${TXT_MAIN}`}>{title}</h3><p className="text-[11px] text-zinc-500">{subtitle}</p></div>
         </div>
-        <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono border ${bCls}`}>{countLabel}</span>
+        <span className={`ch-tbl-cnt ${bCls}`}>{countLabel}</span>
       </div>
       {videos.length > 0 && (
-        <div className="flex items-center justify-between gap-2">
-          <div className={`inline-flex p-1 rounded-xl bg-[#F7F9FC] border ${B_BOX}`}>
+        <div className="ch-row gap-2">
+          <div className="ch-seg-wrap">
             {(['top', 'recent', 'outliers'] as const).map((id) => (
-              <button key={id} type="button" onClick={() => { setSort(id); setPage(1) }} className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold cursor-pointer ${sort === id ? `${BG_ACT} shadow-2xs` : 'text-zinc-500'}`}>{id === 'top' ? 'Popüler' : id === 'recent' ? 'Son' : 'Outlier'}</button>
+              <button key={id} type="button" onClick={() => { setSort(id); setPage(1) }} className={`ch-sort-btn ${sort === id ? `${BG_ACT} shadow-2xs` : 'text-zinc-500'}`}>{id === 'top' ? 'Popüler' : id === 'recent' ? 'Son' : 'Outlier'}</button>
             ))}
           </div>
           <input type="text" value={q} onChange={(e) => { setQ(e.target.value); setPage(1) }} placeholder="Ara..." className={`${INP_CLS} !w-36 !py-1`} />
         </div>
       )}
-      {isLoading ? <div className="p-6 text-center text-xs text-zinc-500 font-mono">Veriler çekiliyor...</div> : !list.length ? <div className={`p-6 rounded-xl border border-dashed ${B_BOX} text-center text-xs text-zinc-500`}>{emptyMessage}</div> : (
+      {isLoading ? <div className="p-6 text-center text-xs text-zinc-500 font-mono">Veriler çekiliyor...</div> : !list.length ? <div className="ch-empty">{emptyMessage}</div> : (
         <>
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead><tr className={`border-b ${B_BOX} text-zinc-500 uppercase text-[10px]`}>{['#', 'Tip', 'Başlık', 'Tarih', 'İzlenme', 'Çarpan', 'Link'].map((h, i) => <th key={h} className={`py-1.5 px-2 ${i >= 4 ? 'text-right' : ''}`}>{h}</th>)}</tr></thead>
+            <table className="ch-tbl">
+              <thead><tr className="border-b border-[#E2E8F0] text-zinc-500 uppercase text-[10px]">{['#', 'Tip', 'Başlık', 'Tarih', 'İzlenme', 'Çarpan', 'Link'].map((h, i) => <th key={h} className={`py-1.5 px-2 ${i >= 4 ? 'text-right' : ''} ${h === 'Link' ? 'sticky right-0 bg-white/95 whitespace-nowrap' : ''}`}>{h}</th>)}</tr></thead>
               <tbody className={`divide-y ${B_SEP}`}>
                 {slice.map((v, i) => (
-                  <tr key={v.id || i} className="hover:bg-[#F1F5F9] [&_td]:py-1.5 [&_td]:px-2">
+                  <tr key={v.id || i} className="ch-tbl-tr">
                     <td className="text-zinc-400 font-mono">{i + 1}</td>
                     <td><span className={`${BADGE_BASE} ${bCls}`}>{badgeText}</span></td>
-                    <td className={`font-medium ${TXT_MAIN} max-w-xs truncate`}>{v.title}</td>
+                    <td className={`font-medium ${TXT_MAIN} max-w-[170px] xl:max-w-[260px] truncate`}>{v.title}</td>
                     <td className="text-zinc-500 text-[11px] whitespace-nowrap">
                       {v.publish_date && v.published_text
                         ? `${v.publish_date} (${v.published_text})`
@@ -110,7 +130,7 @@ export const VideoPerformanceTable: FC<{
                     </td>
                     <td className={`text-right font-bold font-mono ${TXT_MAIN}`}>{v.view_count != null ? formatCount(v.view_count) : '-'}</td>
                     <td className="text-right font-mono">{avg > 0 && v.view_count ? <span className="text-[10px] font-bold text-emerald-600">{(v.view_count / avg).toFixed(1)}x</span> : '-'}</td>
-                    <td className="text-right">
+                    <td className="text-right sticky right-0 bg-white/95 whitespace-nowrap">
                       {v.url ? (
                         <div className="inline-flex items-center justify-end gap-1.5">
                           <button
@@ -121,9 +141,7 @@ export const VideoPerformanceTable: FC<{
                             İzle ↗
                           </button>
                           {onCloneAsTemplate && (
-                            <button type="button" onClick={() => onCloneAsTemplate(v)} className="px-1.5 py-0.5 rounded bg-[#0A192F]/10 text-[#0A192F] border border-[#0A192F]/25 text-[10px] font-bold hover:bg-[#0A192F]/20 cursor-pointer">
-                              Şablon Çıkart
-                            </button>
+                            <CloneTplBtn url={v.url} cloningUrl={cloningUrl} onClick={() => onCloneAsTemplate(v)} testId="table-clone-tpl-btn" />
                           )}
                         </div>
                       ) : '-'}
@@ -137,7 +155,7 @@ export const VideoPerformanceTable: FC<{
         </>
       )}
       {undatedCount != null && undatedCount > 0 && timeCategory && timeCategory !== 'all' && (
-        <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+        <p className="ch-undated">
           Tarihi doğrulanamayan {undatedCount} içerik bu aralık filtresi dışında tutuldu.
         </p>
       )}
@@ -149,34 +167,41 @@ export const ShortsTemplateCard: FC<{
   template: ChannelShortsTemplate
   onSelect: (tpl: ChannelShortsTemplate) => void
   onDelete: (id: string) => void
-}> = ({ template, onSelect, onDelete }) => {
+  onExportJson?: (tpl: ChannelShortsTemplate) => void
+}> = ({ template, onSelect, onDelete, onExportJson }) => {
   const vRef = useRef<HTMLVideoElement>(null)
   const [hasErr, setHasErr] = useState(false)
+  const videoSrc = template.filePath ? toSafeAssetUrl(template.filePath) : ''
   const setLoaded = () => { if (vRef.current && vRef.current.currentTime === 0) vRef.current.currentTime = 0.05 }
 
   return (
     <div
       onClick={() => onSelect(template)}
-      onMouseEnter={() => { if (vRef.current && !hasErr) void vRef.current.play().catch(() => {}) }}
-      onMouseLeave={() => { if (vRef.current) { vRef.current.pause(); vRef.current.currentTime = 0.05 } }}
+      onMouseEnter={() => { if (videoSrc && vRef.current && !hasErr) void vRef.current.play().catch(() => {}) }}
+      onMouseLeave={() => { if (videoSrc && vRef.current) { vRef.current.pause(); vRef.current.currentTime = 0.05 } }}
       style={{ transform: 'perspective(800px) rotateY(-6deg)' }}
-      className={`${CARD_916} overflow-hidden bg-[#07090E] border border-[#CBD5E1] hover:border-[#0A192F] hover:scale-[1.02] hover:[transform:none] cursor-pointer group select-none transition-all`}
+      className="ch-card916 group transition-all"
     >
-      <video ref={vRef} src={toSafeAssetUrl(template.filePath) || undefined} className="w-full h-full object-cover" muted loop playsInline preload="metadata" onLoadedData={setLoaded} onLoadedMetadata={setLoaded} onError={() => setHasErr(true)} />
-      {hasErr && (
-        <div className="absolute inset-0 bg-[#07090E] flex flex-col items-center justify-center p-3 text-center">
-          <AppIcon name="film" className="w-6 h-6 text-white mb-1" />
-          <span className="text-[11px] font-bold text-white truncate">{template.title}</span>
-          <span className="text-[9px] font-mono text-zinc-400">{template.durationSec || 15}s</span>
+      {videoSrc && !hasErr ? (
+        <video ref={vRef} src={videoSrc} className="w-full h-full object-cover" muted loop playsInline preload="metadata" onLoadedData={setLoaded} onLoadedMetadata={setLoaded} onError={() => setHasErr(true)} />
+      ) : (
+        <div className="ch-card916-empty">
+          <AppIcon name="film" className="w-7 h-7 text-zinc-400 mb-1.5" />
+          <span className="text-[10px] font-mono text-zinc-500">Temiz İskelet</span>
         </div>
       )}
-      <div className="absolute top-2 inset-x-2 flex items-center justify-between z-10">
-        <span className="px-2 py-0.5 rounded bg-black/75 text-[10px] font-mono font-bold text-white border border-white/25">9:16</span>
-        <button type="button" onClick={(e) => { e.stopPropagation(); onDelete(template.id) }} className="w-6 h-6 rounded-full bg-black/75 text-zinc-400 hover:text-white flex items-center justify-center opacity-0 group-hover:opacity-100 cursor-pointer" aria-label="Kaldır">
-          <AppIcon name="close" className="w-3 h-3" />
-        </button>
+      <div className="ch-card916-top">
+        <span className="ch-card916-pill">9:16</span>
+        <div className="flex items-center gap-1 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+          {onExportJson && (
+            <button type="button" onClick={(e) => { e.stopPropagation(); onExportJson(template) }} className="ch-card916-pill cursor-pointer" aria-label="JSON Dışa Aktar" title=".JSON Şablon İndir">.JSON</button>
+          )}
+          <button type="button" onClick={(e) => { e.stopPropagation(); onDelete(template.id) }} className="ch-card916-del" aria-label="Kaldır">
+            <AppIcon name="close" className="w-3 h-3" />
+          </button>
+        </div>
       </div>
-      <div className="absolute inset-x-0 bottom-0 p-2.5 bg-black/80 pointer-events-none">
+      <div className="ch-card916-bot">
         <h5 className="text-xs font-bold text-white truncate">{template.title}</h5>
         <span className="text-[10px] font-mono text-zinc-400">{template.durationSec || 15}s</span>
       </div>
@@ -185,13 +210,7 @@ export const ShortsTemplateCard: FC<{
 }
 
 export const AddShortsTemplateCard: FC<{ onClick: () => void; disabled?: boolean }> = ({ onClick, disabled }) => (
-  <button
-    type="button"
-    onClick={onClick}
-    disabled={disabled}
-    style={{ transform: 'perspective(800px) rotateY(-6deg)' }}
-    className={`${CARD_916} border-2 border-dashed ${B_BOX} flex flex-col items-center justify-center p-4 cursor-pointer`}
-  >
+  <button type="button" onClick={onClick} disabled={disabled} style={{ transform: 'perspective(800px) rotateY(-6deg)' }} className="ch-card916-add">
     <div className="w-10 h-10 rounded-full border border-zinc-400 flex items-center justify-center text-xl text-zinc-500">+</div>
     <span className="text-xs font-bold font-mono mt-3">+ ŞABLON</span>
   </button>
@@ -199,50 +218,49 @@ export const AddShortsTemplateCard: FC<{ onClick: () => void; disabled?: boolean
 
 export const ProtoCard: FC<{
   proto: ReturnType<typeof deriveGlobalViralPrototypes>[number]
-  onOpenStudio: () => void
+  cloningUrl?: string | null
+  isCreatingOriginal?: boolean
+  onCreateOriginal?: () => void
+  onOpenStudio?: () => void
   onCloneAsTemplate?: () => void
-}> = ({ proto, onOpenStudio, onCloneAsTemplate }) => {
+}> = ({ proto, cloningUrl, isCreatingOriginal = false, onCreateOriginal, onOpenStudio, onCloneAsTemplate }) => {
   const isShort = proto.format === 'short'
   const canCloneShort = isShort && Boolean(onCloneAsTemplate) && !proto.globalUrl.includes('results?search_query=')
   return (
-    <div className={`p-3.5 rounded-xl border ${B_BOX} ${BG_CARD} flex flex-col justify-between space-y-2.5 hover:border-[#0A192F]`}>
+    <div className="ch-proto-card">
       <div className="space-y-1.5">
-        <div className="flex items-center justify-between text-[11px]">
+        <div className="ch-row text-[11px]">
           <span className={`${BADGE_BASE} font-mono ${isShort ? BADGE_CYAN : BADGE_BLUE}`}>{isShort ? 'SHORTS' : 'VİDEO'}</span>
           <span className="font-mono text-zinc-500 font-bold text-[10px]">SKOR: {proto.viralScore}</span>
         </div>
         <h4 className={`text-xs font-bold ${TXT_MAIN} truncate`} title={proto.globalTitle}>{proto.globalTitle}</h4>
-        <div className={`flex items-center gap-1.5 text-[10px] font-mono text-zinc-500 border-b ${B_SEP} pb-1.5`}>
-          <span className="px-1.5 py-0.5 rounded bg-[#EEF2F6] text-[#0A192F] font-semibold truncate max-w-[160px]" title={proto.sourceChannelName}>{proto.sourceChannelName}</span>
+        <div className="ch-proto-meta">
+          <span className="ch-proto-src" title={proto.sourceChannelName}>{proto.sourceChannelName}</span>
           <span>•</span>
-          <span>{proto.globalViewsFormatted} • {proto.durationText}</span>
+          <span className="truncate">{proto.globalViewsFormatted} • {proto.likesFormatted} • {proto.durationText}</span>
         </div>
-        <div className={`p-2 rounded-lg ${TAB_BLUE} border text-[11px]`}>
+        <div className="ch-cbox-angle">
+          <span className="ch-lbl-xs">Özgün Kanal Uyarlama Açısı</span>
           <p className={`font-bold ${TXT_MAIN} truncate`}>{proto.prototypeTitle}</p>
           <p className="text-zinc-500 italic line-clamp-1">&ldquo;{proto.prototypeHook}&rdquo;</p>
         </div>
       </div>
       <div className="space-y-1.5">
-        <button type="button" onClick={onOpenStudio} className={`${BTN_DARK} w-full`}>
-          <span>Şablon Seç & Stüdyoda Üret</span>
+        <button
+          type="button"
+          data-testid="create-original-short-btn"
+          disabled={isCreatingOriginal}
+          onClick={onCreateOriginal ?? onOpenStudio}
+          className={`${BTN_DARK} w-full`}
+        >
+          {isCreatingOriginal && <AppIcon name="spin" className="w-3 h-3 animate-spin" />}
+          <span>{isCreatingOriginal ? 'Özgün Üretiliyor...' : '✦ Kanalım İçin Özgün Üret'}</span>
           <AppIcon name="right" className="w-3 h-3" />
         </button>
-        <div className="flex items-center justify-between gap-2 pt-0.5">
-          <button
-            type="button"
-            onClick={() => void openExternalWithToast(proto.globalUrl)}
-            className="hover:underline font-semibold text-[11px] text-[#0A192F] cursor-pointer"
-          >
-            İzle ↗
-          </button>
-          {canCloneShort && (
-            <button
-              type="button"
-              onClick={onCloneAsTemplate}
-              className="px-1.5 py-0.5 rounded bg-[#0A192F]/10 text-[#0A192F] border border-[#0A192F]/25 text-[10px] font-bold hover:bg-[#0A192F]/20 cursor-pointer"
-            >
-              Şablon Çıkart
-            </button>
+        <div className="ch-row gap-2 pt-0.5">
+          <button type="button" onClick={() => void openExternalWithToast(proto.globalUrl)} className="hover:underline font-semibold text-[11px] text-[#0A192F] cursor-pointer">İzle ↗</button>
+          {canCloneShort && onCloneAsTemplate && (
+            <CloneTplBtn url={proto.globalUrl} cloningUrl={cloningUrl} onClick={onCloneAsTemplate} label="Yapıyı Sök" />
           )}
         </div>
       </div>
@@ -256,23 +274,14 @@ export const TimeFilterBar: FC<{
 }> = ({ value, onChange }) => {
   const windowLabel = value === '1_month' ? 'Son 30 Gün' : value === '1_year' ? 'Son 365 Gün' : 'Tüm Çekilen Kayıtlar'
   return (
-    <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-2xl ${BG_CARD} border ${B_BOX}`}>
+    <div className="ch-timebar">
       <div className="flex items-center gap-2">
         <span className={`text-xs font-bold ${TXT_MAIN}`}>Zaman Aralığı</span>
-        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[#EEF2F6] text-[#0A192F] border border-[#CBD5E1]">
-          {windowLabel}
-        </span>
+        <span className="ch-time-pill">{windowLabel}</span>
       </div>
-      <div className={`inline-flex items-center p-1 rounded-xl bg-[#F7F9FC] border ${B_BOX}`}>
+      <div className="ch-seg-wrap">
         {([['1_month', 'Son 1 Ay'], ['1_year', 'Son 1 Yıl'], ['all', 'Tümü']] as const).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => onChange(id)}
-            className={`px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer ${value === id ? `${BG_ACT} shadow-xs` : 'text-zinc-500'}`}
-          >
-            {label}
-          </button>
+          <button key={id} type="button" onClick={() => onChange(id)} className={`ch-time-btn ${value === id ? `${BG_ACT} shadow-xs` : 'text-zinc-500'}`}>{label}</button>
         ))}
       </div>
     </div>

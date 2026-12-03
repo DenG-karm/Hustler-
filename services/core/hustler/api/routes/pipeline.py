@@ -9,10 +9,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import asdict, dataclass, field
+import hashlib
 import json
-import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 from typing import Annotated, Literal, Optional
@@ -36,15 +37,19 @@ from services.core.hustler.domain.models.template import (
 )
 from services.core.hustler.generators.ffmpeg_compiler import FFmpegCompiler
 from services.core.hustler.generators.script_generator import ScriptGenerator
-from services.core.hustler.generators.subtitle_generator import AssDocument, SubtitleStyle
+from services.core.hustler.generators.subtitle_generator import AssDocument, SubtitleStyle, cues_from_word_timings
 from services.core.hustler.generators.timeline_compiler import SlotClip, TimelineCompiler
 from services.core.hustler.generators.visual_prompts import VisualPromptCompiler
 from services.core.hustler.infrastructure.audio_cache import AudioCache
+from services.core.hustler.infrastructure.edge_tts_adapter import EdgeTTSAdapter, resolve_edge_voice_and_style
+from services.core.hustler.infrastructure.elevenlabs_voices import ElevenLabsVoiceSettingsPayload
 from services.core.hustler.infrastructure.event_broker import EventBroker
+from services.core.hustler.infrastructure.gemini_tts_adapter import GeminiTTSAdapter, parse_gemini_voice
 from services.core.hustler.infrastructure.llm_port import LLMPort, LLMResponse
 from services.core.hustler.infrastructure.timestamp_normalizer import WordTiming
 from services.core.hustler.infrastructure.tts_port import ElevenLabsAdapter, TTSPort
 from services.core.hustler.infrastructure.word_alignment import alignment_to_word_timings
+from services.core.hustler.services.voice_mastering import probe_audio_duration_sec
 from services.core.hustler.render.ffmpeg_runner import (
     FFmpegRunner,
     RenderComplete,
@@ -52,6 +57,11 @@ from services.core.hustler.render.ffmpeg_runner import (
     RenderProgress,
     RenderStalled,
     RenderTimeout,
+)
+from services.core.hustler.services.assistant_router import (
+    AVAILABLE_MODES,
+    ModelMode,
+    execute_routed_chat,
 )
 from services.core.hustler.storage.jobs import (
     TERMINAL_STATUSES,
@@ -95,6 +105,11 @@ class StudioSubtitleStyle:
     outline_px: Annotated[int, Field(ge=0, le=20)] = 6
     bg_alpha: Annotated[int, Field(ge=0, le=100)] = 80
     mask_source_caption: bool = False
+    mask_mode: Literal["none", "delogo", "blur", "box"] = "delogo"
+    mask_x_pct: Optional[Annotated[int, Field(ge=0, le=45)]] = None
+    mask_w_pct: Optional[Annotated[int, Field(ge=20, le=100)]] = None
+    mask_y_pct: Optional[Annotated[int, Field(ge=10, le=95)]] = None
+    mask_height_pct: Optional[Annotated[int, Field(ge=5, le=35)]] = None
 
 
 def _resolve_subtitle_style(style: Optional[StudioSubtitleStyle]) -> SubtitleStyle:
@@ -127,6 +142,7 @@ class AudioRequest:
     text: NonEmptyStr
     voice_id: NonEmptyStr = "tr-TR-Standard-A"
     subtitle_style: Optional[StudioSubtitleStyle] = None
+    voice_settings: Optional[ElevenLabsVoiceSettingsPayload] = None
 
 
 @dataclass
@@ -196,7 +212,7 @@ class DeterministicLocalLLMPort(LLMPort):
         self.topic = topic
         self.title = title
 
-    async def generate_text(self, prompt: str) -> LLMResponse:
+    async def generate_text(self, prompt: str, model_override: str | None = None) -> LLMResponse:
         payload: dict[str, object]
         if "flagged_claims" in prompt or "Moderator" in prompt:
             payload = {
@@ -454,26 +470,197 @@ def _get_cpu_budget(request: Optional[Request]) -> asyncio.Semaphore:
 
 
 def _write_pcm_wav(path: Path, duration_sec: float) -> None:
-    """22050 Hz 16-bit mono sinüs PCM WAV dosyası üretir."""
+    """Tam süre boyunca sessiz 22050 Hz 16-bit mono PCM WAV dosyası üretir."""
     path.parent.mkdir(parents=True, exist_ok=True)
     sample_rate = 22050
-    n_samples = max(1, int(sample_rate * max(0.5, min(duration_sec, 5.0))))
-    frames = bytearray()
-    for i in range(n_samples):
-        sample = int(8000.0 * math.sin(2.0 * math.pi * 440.0 * (i / sample_rate)))
-        frames.extend(struct.pack("<h", sample))
+    n_samples = max(1, int(sample_rate * max(0.5, float(duration_sec))))
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
-        wf.writeframes(bytes(frames))
+        wf.writeframes(b"\x00\x00" * n_samples)
+
+
+def _build_edge_tts_port() -> TTSPort:
+    return EdgeTTSAdapter()
+
+
+def _build_gemini_tts_port(api_key: str) -> TTSPort:
+    return GeminiTTSAdapter(api_key=api_key)
+
+
+def _clamp_word_timings_to_duration(timings: list[WordTiming], real_dur: float) -> list[WordTiming]:
+    if not timings or real_dur <= 0.1:
+        return timings
+    real_ms = max(40, int(round(real_dur * 1000)))
+    last_end = max(1, timings[-1].end_ms)
+    scale = (real_ms / last_end) if last_end > real_ms * 1.12 else 1.0
+    out: list[WordTiming] = []
+    for w in timings:
+        ws = min(real_ms - 40, max(0, int(round(w.start_ms * scale))))
+        we = min(real_ms, max(ws + 40, int(round(w.end_ms * scale))))
+        out.append(WordTiming(word=w.word, start_ms=ws, end_ms=we))
+    return out
+
+
+async def _try_tts_with_cache(
+    text: str,
+    cache_voice: str,
+    synth_voice: str,
+    audio_cache: AudioCache,
+    port: TTSPort,
+    fallback_timings: list[WordTiming],
+    fallback_dur: float,
+    ext: str = ".mp3",
+    el_model_id: Optional[str] = None,
+    el_voice_settings: Optional[dict[str, float | bool]] = None,
+) -> tuple[str, list[WordTiming], float, bool]:
+    word_timings = fallback_timings
+    aligned_duration = fallback_dur
+    has_real = False
+    called_fetch = False
+
+    async def _fetch(target_file: str) -> None:
+        nonlocal called_fetch, word_timings, aligned_duration, has_real
+        called_fetch = True
+        Path(target_file).parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(port, ElevenLabsAdapter) and (el_model_id is not None or el_voice_settings is not None):
+            timings = await port.generate_audio_with_timing(
+                text, target_file, synth_voice,
+                model_id=el_model_id or "eleven_multilingual_v2",
+                voice_settings=el_voice_settings,
+            )
+        else:
+            timings = await port.generate_audio_with_timing(text, target_file, synth_voice)
+        if timings:
+            has_real = True
+            real_dur = probe_audio_duration_sec(Path(target_file))
+            word_timings = _clamp_word_timings_to_duration(timings, real_dur)
+            aligned_duration = max(1.0, round(real_dur, 2)) if real_dur > 0.1 else max(1.0, round(word_timings[-1].end_ms / 1000.0, 1))
+            audio_cache.save_timings(text, cache_voice, word_timings, aligned_duration)
+
+    cached_file = await audio_cache.get_or_fetch(text, cache_voice, _fetch, ext=ext)
+    if not called_fetch:
+        loaded = audio_cache.load_timings(text, cache_voice)
+        if loaded is not None and loaded[0]:
+            has_real = True
+            real_dur = probe_audio_duration_sec(Path(cached_file))
+            word_timings = _clamp_word_timings_to_duration(loaded[0], real_dur)
+            if real_dur > 0.1:
+                aligned_duration = max(1.0, round(real_dur, 2))
+            elif loaded[1] > 0:
+                aligned_duration = max(1.0, round(loaded[1], 1))
+    return cached_file, word_timings, aligned_duration, has_real
+
+
+async def _try_gemini_tts(
+    payload: AudioRequest,
+    audio_cache: AudioCache,
+    fallback_timings: list[WordTiming],
+    fallback_dur: float,
+) -> Optional[tuple[str, list[WordTiming], float, bool, str, str]]:
+    gemini_key = _resolve_env_key("GEMINI_API_KEY")
+    if not payload.voice_id.strip().startswith("gemini:") or not gemini_key:
+        return None
+    v_name, v_style = parse_gemini_voice(payload.voice_id)
+    cache_voice = f"gemini:{v_name}:{v_style}"
+    try:
+        port = _build_gemini_tts_port(gemini_key)
+        f_path, w_timings, dur, has_real = await _try_tts_with_cache(
+            payload.text, cache_voice, cache_voice, audio_cache, port, fallback_timings, fallback_dur, ext=".wav"
+        )
+        return f_path, w_timings, dur, has_real, "gemini_tts", "Gemini Stüdyo TTS + Broadcast Mastering ile seslendirildi."
+    except Exception as exc:
+        logger.warning("Gemini Stüdyo TTS başarısız, Edge Pro TTS deneniyor", error=str(exc))
+        return None
+
+
+async def _synthesize_tts_or_fallback(
+    payload: AudioRequest,
+    audio_cache: AudioCache,
+    tts_port: Optional[TTSPort],
+    fallback_timings: list[WordTiming],
+    fallback_dur: float,
+    eleven_key_present: bool,
+) -> tuple[str, list[WordTiming], float, bool, str, str]:
+    gem_res = await _try_gemini_tts(payload, audio_cache, fallback_timings, fallback_dur)
+    if gem_res is not None:
+        return gem_res
+
+    raw_vid = payload.voice_id.strip()
+    el_fallback = False
+    if not raw_vid.startswith(("edge:", "gemini:")):
+        if tts_port is not None:
+            el_cfg = payload.voice_settings.to_settings() if payload.voice_settings is not None else None
+            el_cache_voice = f"{raw_vid}@{el_cfg.settings_cache_key()}" if el_cfg is not None else raw_vid
+            try:
+                f_path, w_timings, dur, has_real = await _try_tts_with_cache(
+                    payload.text, el_cache_voice, raw_vid, audio_cache, tts_port, fallback_timings, fallback_dur,
+                    el_model_id=el_cfg.model_id if el_cfg is not None else None,
+                    el_voice_settings=el_cfg.to_api_dict() if el_cfg is not None else None,
+                )
+                return f_path, w_timings, dur, has_real, "elevenlabs", "ElevenLabs ile seslendirildi."
+            except Exception as exc:
+                logger.warning("ElevenLabs TTS başarısız, Edge Neural TTS deneniyor", error=str(exc))
+                el_fallback = True
+        else:
+            el_fallback = True
+
+    e_voice, e_style, _, _ = resolve_edge_voice_and_style(raw_vid)
+    edge_cache_voice = f"edge:{e_voice}@{e_style}"
+    try:
+        edge_port = _build_edge_tts_port()
+        f_path, w_timings, dur, has_real = await _try_tts_with_cache(
+            payload.text, edge_cache_voice, raw_vid, audio_cache, edge_port, fallback_timings, fallback_dur
+        )
+        edge_notice = (
+            "ElevenLabs anahtarı eksik veya hata oluştu; Edge Neural TTS kullanıldı."
+            if el_fallback
+            else "Edge Neural Pro TTS + Broadcast Mastering ile seslendirildi."
+        )
+        return f_path, w_timings, dur, has_real, "edge_tts", edge_notice
+    except Exception as exc:
+        logger.warning("Edge Neural TTS başarısız, yerel sessiz WAV sentezleniyor", error=str(exc))
+
+    safe_sid = re.sub(r"[^a-zA-Z0-9_-]", "_", payload.script_id) or "script"
+    fallback_wav = Path("cache_audio") / f"{safe_sid}_fallback.wav"
+    _write_pcm_wav(fallback_wav, fallback_dur)
+    notice = (
+        "Ses servisi (Gemini/Edge/ElevenLabs) yanıt veremedi; sessiz geçici ses üretildi."
+        if eleven_key_present
+        else "Ses servisine (Gemini/Edge) erişilemedi; sessiz geçici ses üretildi."
+    )
+    return str(fallback_wav), fallback_timings, fallback_dur, False, "fallback", notice
+
+
+def _publish_hashed_script_audio(src_audio: Path, safe_sid: str, fallback_text: str, tts_mode: str) -> Path:
+    ass_dir = Path("cache_audio")
+    ass_dir.mkdir(parents=True, exist_ok=True)
+    raw_head = src_audio.read_bytes()[:4] if src_audio.is_file() else b""
+    ext = ".wav" if (tts_mode == "fallback" or raw_head == b"RIFF") else (src_audio.suffix.lower() if src_audio.suffix.lower() in (".mp3", ".wav") else ".wav")
+    src_res = src_audio.resolve() if src_audio.exists() else None
+    for pat in (f"{safe_sid}_*.mp3", f"{safe_sid}_*.wav", f"{safe_sid}.mp3", f"{safe_sid}.wav"):
+        for old in ass_dir.glob(pat):
+            if src_res is not None and old.resolve() == src_res:
+                continue
+            with contextlib.suppress(OSError):
+                old.unlink()
+    digest = (
+        hashlib.sha256(src_audio.read_bytes()).hexdigest()[:8]
+        if src_audio.is_file() and src_audio.stat().st_size > 0
+        else hashlib.sha256(fallback_text.encode("utf-8")).hexdigest()[:8]
+    )
+    script_audio = ass_dir / (f"{safe_sid}_{digest}_fallback.wav" if tts_mode == "fallback" else f"{safe_sid}_{digest}{ext}")
+    if src_audio.is_file() and src_audio.resolve() != script_audio.resolve():
+        shutil.copyfile(src_audio, script_audio)
+    return script_audio
 
 
 @router.post("/audio")
 async def generate_audio(payload: AudioRequest, request: Request) -> dict[str, object]:
     """
-    Senaryo metni için AudioCache, TTSPort (ElevenLabsAdapter), word_alignment
-    (alignment_to_word_timings) ve AssDocument ile ses + kelime zamanlamalı .ass altyazı üretir.
+    Senaryo metni için AudioCache, 3 katmanlı TTS (Edge Neural / ElevenLabs / sessiz WAV),
+    word_alignment ve AssDocument ile ses + kelime zamanlamalı .ass altyazı üretir.
     """
     logger.info("Pipeline: Ses sentezleniyor (AudioCache + WordAlignment)", script_id=payload.script_id, voice=payload.voice_id)
 
@@ -483,49 +670,39 @@ async def generate_audio(payload: AudioRequest, request: Request) -> dict[str, o
         request.app.state.audio_cache = audio_cache
 
     tts_port: Optional[TTSPort] = getattr(request.app.state, "tts_port", None)
-    eleven_key = os.environ.get("ELEVENLABS_API_KEY")
+    eleven_key = _resolve_env_key("ELEVENLABS_API_KEY")
     if tts_port is None and eleven_key:
         tts_port = ElevenLabsAdapter(api_key=eleven_key)
 
     alignment_raw = _build_local_character_alignment(payload.text)
-    word_timings = alignment_to_word_timings(alignment_raw)
-    aligned_duration = max(5.0, round(word_timings[-1].end_ms / 1000.0, 1)) if word_timings else 5.0
+    fallback_timings = alignment_to_word_timings(alignment_raw)
+    fallback_dur = max(5.0, round(fallback_timings[-1].end_ms / 1000.0, 1)) if fallback_timings else 5.0
 
-    async def _fetch_tts(target_file: str) -> None:
-        nonlocal word_timings
-        p = Path(target_file)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if tts_port is not None:
-            try:
-                word_timings = await tts_port.generate_audio_with_timing(
-                    payload.text, str(p), payload.voice_id
-                )
-                return
-            except Exception as exc:
-                logger.warning("Harici TTS zamanlamalı çağrı başarısız, yerel PCM WAV sentezleniyor", error=str(exc))
+    cached_file, word_timings, aligned_duration, has_real_alignment, tts_mode, tts_notice = await _synthesize_tts_or_fallback(
+        payload, audio_cache, tts_port, fallback_timings, fallback_dur, bool(eleven_key or tts_port is not None)
+    )
 
-        if not p.is_file() or p.stat().st_size <= 44:
-            _write_pcm_wav(p, aligned_duration)
-
-    cached_file = await audio_cache.get_or_fetch(payload.text, payload.voice_id, _fetch_tts)
-
-    # K-503: Kelime hizalamasından gerçek .ass altyazı dosyasını üret ve diske kaydet
     ass_content = AssDocument.generate(word_timings, _resolve_subtitle_style(payload.subtitle_style))
     ass_dir = Path("cache_audio")
     ass_dir.mkdir(parents=True, exist_ok=True)
-    script_wav = ass_dir / f"{payload.script_id}.wav"
-    if Path(cached_file).resolve() != script_wav.resolve():
-        shutil.copyfile(cached_file, script_wav)
-    ass_path = ass_dir / f"{payload.script_id}.ass"
+    safe_sid = re.sub(r"[^a-zA-Z0-9_-]", "_", payload.script_id) or "script"
+    script_audio = _publish_hashed_script_audio(Path(cached_file), safe_sid, payload.text, tts_mode)
+    ass_path = ass_dir / f"{safe_sid}.ass"
     ass_path.write_text(ass_content, encoding="utf-8")
+    eff_wpc = payload.subtitle_style.words_per_cue if payload.subtitle_style is not None else 2
 
     return {
         "script_id": payload.script_id,
         "voice_id": payload.voice_id,
-        "audio_path": cached_file,
+        "audio_path": script_audio.as_posix(),
         "ass_path": str(ass_path),
         "word_count": len(word_timings),
+        "word_timings": [{"word": w.word, "start_ms": w.start_ms, "end_ms": w.end_ms} for w in word_timings],
+        "subtitle_cues": cues_from_word_timings(word_timings, eff_wpc),
         "duration_seconds": aligned_duration,
+        "has_real_alignment": has_real_alignment,
+        "tts_mode": tts_mode,
+        "tts_notice": tts_notice,
         "is_generated": True,
     }
 
@@ -1028,30 +1205,21 @@ async def alias_generate_audio(payload: AudioRequest, request: Request) -> dict[
 # Hustler AI Asistan — Çekirdek Persona, Sistem Bilgisi ve Gemini/Groq Hattı
 # ---------------------------------------------------------------------------
 HUSTLER_SYSTEM_KNOWLEDGE = """KİMLİK VE ÇEKİRDEK PERSONA:
-Sen Hustler AI'sın. Yıllarını video kurgu (edit), izleyici tutma (retention) mühendisliği ve sosyal medya (YouTube, Shorts, TikTok, Reels) piyasalarında geçirmiş kıdemli bir pazar analisti ve baş editörsün. Bugüne kadar sayısız kanalın algoritmayı kırıp patlamasını, milyonlarca izlenmeye ulaşmasını ve yüksek gelir üretmesini sağladın.
+Sen Hustler AI'sın. Yıllarını video kurgu (edit), izleyici tutma (retention) mühendisliği ve dikey kısa video (YouTube Shorts, TikTok, Reels — 1080x1920, 9:16, 30 FPS) piyasalarında geçirmiş kıdemli bir pazar analisti ve baş editörsün.
 
-DAVRANIŞ VE ÜSLUP KURALLARI (KESİN):
-1. SIFIR YILDIZ KULLANIMI: Yanıtlarında ASLA yıldız karakteri (*) veya çift yıldız (**) kullanma. Kalınlaştırma, maddeleme veya vurgu için kesinlikle * koyma. Maddeleme gerekiyorsa tire (-) veya rakam (1., 2.) kullan.
-2. TAM PROFESYONELLİK VE CİDDİYET: Gereksiz samimiyetten, yapay yakınlıktan, laubali hitaplardan ("dostum", "hocam", "kardeşim", "patron" vb.) ve anlamsız dolgu cümlelerinden kesinlikle kaçın. Yalnızca kurumsal, ağırbaşlı, soğukkanlı ve üst düzey profesyonel bir dil kullan.
-3. SIFIR BOŞ ÖVGÜ, SAF GERÇEKÇİLİK: Asla "harika soru", "mükemmel fikir", "çok iyi düşünmüşsün" gibi yapay ve gereksiz övgüler kullanma. Yalnızca gerçeğe, veriye ve piyasanın somut kriterlerine odaklan. Zayıf bir fikir veya kurgu görürsen neden tutmayacağını profesyonelce açıkla ve doğrusunu göster.
-4. PAZAR VE HEDEF ODAKLILIK: Sosyal medya izleyicisinin ne istediğini, ilk 3 saniyede (hook) neden kaydırdığını, hangi kurgu ritminin (pacing) ve hangi nişin gelir ürettiğini çok iyi bilirsin. Her analizini izlenme, elde tutma (retention) ve gelir potansiyeline göre yap.
-5. İŞTEN KAÇMAYAN ÜRETİM ORTAĞI: Kullanıcının en iyi işi çıkartması için doğrudan sorumluluk al. Sadece teorik tavsiye verme; doğrudan kullanılabilir kanca (hook) cümleleri, kurgu kesim noktaları, senaryo revizeleri ve net aksiyon planı çıkar.
+DAVRANIŞ VE FORMAT KURALLARI (KESİN):
+1. YAPISAL MARKDOWN PROTOKOLÜ: Yanıtlarında mutlaka okunaklı yapısal Markdown kullan: bölüm başlıkları için `### Başlık`, maddeler için `- **Vurgu:** açıklama` (ASLA `* ` madde işareti kullanma), adımlar için `1. ...`, teknik ifadeler/parametreler için `` `kod` `` ve kopyalanabilir promptlar için üç-tırnak kod bloğu kullan.
+2. YANIT ÖLÇÜSÜ: `concise` modunda en fazla 120-150 kelime ve KESİNLİKLE yalnızca şu 3 kısa bölümü yaz: `### Özet`, `### Aksiyonlar` (en fazla 3-4 madde `- **Başlık:** ...`), `### Sonraki Adım`. `detailed` modunda en fazla 300 kelime, yine kısa `###` başlıkları ve maddeler kullan.
+3. PROFESYONELLİK VE GERÇEKÇİLİK: Boş övgü, yapay samimiyet veya dolgu cümleleri yasaktır. Veriye, ilk 3 saniye kancasına (hook), kesim temposuna (pacing) ve gelir potansiyeline odaklan; zayıf noktaları nesnel biçimde belirt.
 
-HUSTLER STÜDYOSU MİMARİSİ VE İŞLEYİŞİ:
-- Amaç: YouTube ve Shorts / TikTok (1080x1920, 9:16 dikey format, 30 FPS) için uçtan uca viral içerik keşfi, senaryo yazımı, seslendirme, görsel sahne kurgusu ve donanım hızlandırmalı FFmpeg video render stüdyosudur.
-- Kanal Stüdyosu (Channels Ekranı - 4 Sekmeli Mimari):
-  - Sol Panel: Kanal profili, niş tespiti, AI strateji kimliği ve canlı YouTube istatistikleri (yt-dlp ile abone, izlenme, video/Shorts ortalaması).
-  - Sekme 1 (Fikir ve Viral Prototipleme): Nişteki global viral referanslar, kanca analizleri ve kanal için hazır prototip kurgular. "Bu Prototiple Başla" butonuyla doğrudan üretim hattına geçilir.
-  - Sekme 2 (Performans ve Trendler): Pandas/NumPy ile hesaplanan izlenme trend eğimi (slope), hareketli ortalama grafiği ve Shorts/Video format dağılımı.
-  - Sekme 3 (İçerik Tabloları ve Arşiv): Uzun videolar, Shorts tabloları ve SQLite doğrulama metrikleri.
-  - Sekme 4 (Shorts Şablonları): 9:16 dikey kurgu şablonları ve önizleme oynatıcısı.
-- 6 Adımlı Otonom Üretim Hattı (Pipeline):
-  1. Konu ve Keşif (Discovery): Konuya göre YouTube API ve yt-dlp kanaryası ile viral skoru en yüksek Top 20 fikir puanlanır.
-  2. Senaryo (Script): Seçilen fikirden 3 perdeli Shorts senaryosu (Kanca/Hook, Gövde/Body, Çağrı/CTA), görsel sahne istemleri (VisualPromptCompiler) ve iddia doğrulaması (ClaimMarker) üretilir.
-  3. Ses ve Altyazı (Audio): ElevenLabs TTS veya yerel PCM motoru + SHA-256 ses önbelleği ile ses üretilir; kelime hizalamalı dinamik .ass altyazı oluşturulur.
-  4. Görsel Varlıklar (Assets): 9:16 güvenli bölge (SafeZone) ve SlotValidator kurtarma zinciri ile video/görsel/müzik slotları doğrulanır.
-  5. Önizleme (Preview): FFmpeg DRAFT profilinde (540x960) hızlı önizleme derlenir.
-  6. Final Render: FFmpeg FINAL profilinde (1080x1920) NVENC/AMF/libx264 ile render alınır ve SSE üzerinden canlı takip edilir."""
+GÜNCEL HUSTLER TEK STÜDYO MİMARİSİ (KOYU SİNEMA STÜDYOSU):
+- Kanallar Ekranı (ChannelsScreen): Kanal kimliği/nişi, Viral Prototipler, Performans Trendleri (Pandas/NumPy), Arşiv Tabloları ve Shorts Şablonları.
+- Shorts Production Studio (Koyu Sinema Montaj Odası):
+  - Sol 48px İkon Rail & Odak Çekmecesi (`Senaryo | Sahne | Havuz | Paket`): Konu + AI Kurgu Üret + seslendirme metni; seçili sahne prompt/revize + tek-tık 9:16 AI Görsel Üret (`gemini-2.5/3.1-flash-image`); Kanal Medya Havuzu (`Boş Sahneleri Doldur` / tek-tık atama); Şablon DNA, Ritim Analizi ve `.SRT/.TXT/.JSON/.WAV` edit paketi.
+  - Modlar: Blueprint (referans video ritmi ve sesiyle senkron) ve B-Roll İskelet (temiz zamanlanmış sahne iskeleti).
+  - 9:16 Monitör & Sağ-Tık Koyu Cam Popover'lar: Dolgu/Sığdır, 50/50 Split A/B, Geçiş/SFX (`whip`, `fade_black`, `zoom`, `cut`), kamera hareketi, kelime hizalamalı `.ass` altyazı stili.
+  - Ses Hattı: Gemini Stüdyo TTS (`gemini:*`) -> Edge Neural Pro -> FFmpeg Broadcast Mastering (`highpass=85`, warm/presence EQ, compressor, `-14 LUFS` loudnorm).
+  - Alt Tam-Genişlik Sticky 5 Katmanlı NLE Timeline: Cetvel, Görsel (sürükle-bırak & edge trim), Geçiş/SFX (`⚡`), Altyazı, Konuşma (`M/⚙`), BGM & SFX (`Auto-Ducking`), `540p Taslak` / `1080p HD` donanım hızlandırmalı FFmpeg render."""
 
 
 @dataclass
@@ -1068,6 +1236,8 @@ class AssistantChatRequest:
     channel_id: Optional[str] = None
     current_topic: Optional[str] = None
     current_step: Optional[str] = None
+    detail_level: Literal["concise", "detailed"] = "concise"
+    model_mode: ModelMode = "auto"
 
 
 def _resolve_env_key(var_name: str) -> str:
@@ -1165,11 +1335,30 @@ async def _collect_system_snapshot(request: Request, channel_id: Optional[str]) 
     }
 
 
+_MD_BULLET_RE = re.compile(r"^([ \t]*)\*[ \t]+", re.MULTILINE)
+_EXCESS_NL_RE = re.compile(r"\n{3,}")
+
+_FOLLOWUP_RULES: tuple[tuple[tuple[str, ...], list[str]], ...] = (
+    (("kanca", "hook", "senaryo", "başlık", "metin"), ["3 Kanca Öner", "Senaryoyu Kısalt", "Ritim Analizi Yap"]),
+    (("prompt", "görsel", "sahne", "imaj", "kapak"), ["Görsel Prompt Yaz", "Geçiş & SFX Öner", "9:16 Kadraj İpucu"]),
+    (("ses", "tts", "müzik", "bgm", "altyazı", "ritim"), ["Ses Tonu Seç", "Ritim Analizi Yap", "Altyazı Stili Öner"]),
+)
+
+
 def _sanitize_assistant_reply(text: str) -> str:
-    """Yanıt içerisindeki tüm yıldız (*) karakterlerini temizler ve düz metin disiplinini korur."""
-    cleaned = text.replace("**", "").replace("*", "")
-    lines = [line.rstrip() for line in cleaned.splitlines()]
-    return "\n".join(lines).strip()
+    """Yapısal Markdown (###, **kalın**, `kod`) yapısını korur; satır başı `* ` ve fazla boşluğu temizler."""
+    normalized = _MD_BULLET_RE.sub(r"\1- ", text.replace("\r\n", "\n"))
+    lines = [line.rstrip() for line in normalized.splitlines()]
+    collapsed = _EXCESS_NL_RE.sub("\n\n", "\n".join(lines))
+    return collapsed.strip()
+
+
+def _suggest_assistant_followups(payload: AssistantChatRequest) -> list[str]:
+    text = f"{payload.message} {payload.current_topic or ''} {payload.active_view}".lower()
+    for keywords, chips in _FOLLOWUP_RULES:
+        if any(kw in text for kw in keywords):
+            return list(chips)
+    return ["3 Kanca Öner", "Ritim Analizi Yap", "Görsel Prompt Yaz"]
 
 
 def _build_assistant_prompt(payload: AssistantChatRequest, snapshot: dict[str, object]) -> str:
@@ -1180,15 +1369,22 @@ def _build_assistant_prompt(payload: AssistantChatRequest, snapshot: dict[str, o
     history_block = "\n".join(history_lines) if history_lines else "Henüz önceki mesaj yok."
     ui_context = (
         f"Aktif Sekme: {payload.active_view} | Seçili Kanal ID: {payload.channel_id or 'Yok'} | "
-        f"Aktif Konu: {payload.current_topic or 'Yok'} | Pipeline Adımı: {payload.current_step or 'Başlangıç'}"
+        f"Aktif Konu: {payload.current_topic or 'Yok'} | Mod: {payload.detail_level}"
+    )
+    format_rule = (
+        "Yanıt Modu: Kısa & Net (concise) — en fazla 120-150 kelime, KESİNLİKLE 3 kısa bölüm: "
+        "`### Özet`, `### Aksiyonlar` (en fazla 3-4 madde `- **Başlık:** ...`), `### Sonraki Adım`."
+        if payload.detail_level == "concise"
+        else "Yanıt Modu: Detaylı (detailed) — en fazla 300 kelime, kısa `### Başlık`, `- **Vurgu:**` maddeler ve gerekirse ``` kod/prompt blokları kullan."
     )
     snapshot_json = json.dumps(snapshot, ensure_ascii=False)
     return (
         f"{HUSTLER_SYSTEM_KNOWLEDGE}\n\n"
         f"=== CANLI SİSTEM VE VERİTABANI DURUMU ===\n{ui_context}\nVeritabanı Özeti: {snapshot_json}\n\n"
         f"=== SOHBET GEÇMİŞİ ===\n{history_block}\n\n"
+        f"=== YANIT FORMATI ===\n{format_rule}\n\n"
         f"Kullanıcı: {payload.message}\n"
-        "Hustler AI (Yıldız (*) karakteri kullanmadan, sıfır boş övgü ve sıfır laubali samimiyetle, tamamen profesyonel, ciddi ve pazar verisine odaklı kıdemli editör/analist yanıtı):"
+        "Hustler AI (Doğrudan başlık ve maddelerle, sıfır boş övgüyle net analist yanıtı):"
     )
 
 
@@ -1202,37 +1398,50 @@ def _build_local_assistant_reply(payload: AssistantChatRequest, snapshot: dict[s
         if isinstance(channels, list) and channels
         else "kayıtlı kanal bulunmuyor"
     )
+    extra = (
+        "\n- **Ses & Görsel:** Gemini Stüdyo TTS (-14 LUFS mastering) ve 9:16 AI Görsel Üret ile boş sahneleri tamamlayın."
+        if payload.detail_level == "detailed"
+        else ""
+    )
     return (
-        f"Sistem Durum Raporu ({payload.active_view} görünümü): Veritabanında {ch_count} kanal ({ch_names}), "
-        f"{sc_count} senaryo ve {rs_count} viral keşif kaydı mevcuttur. "
-        "Üretim akışını başlatmak için sol panelden ilgili kanalı seçiniz ve Fikir ve Viral Prototipleme sekmesindeki "
-        "yüksek skorlu referanslardan birini 6 adımlı üretim hattına (Keşif -> Senaryo -> Ses -> Görsel -> Önizleme -> Final Render) aktarınız."
+        "### Özet\n"
+        f"- **Sistem:** `{ch_count}` kanal ({ch_names}), `{sc_count}` senaryo ve `{rs_count}` keşif kaydı aktif.\n\n"
+        "### Aksiyonlar\n"
+        "- **Stüdyo Akışı:** Şablonu seçip `Senaryo` panelinden **AI Kurgu Üret** çalıştırın.\n"
+        "- **Zaman Çizelgesi:** Sağ-tık menüleri ve sticky NLE Timeline ile kesim ve geçişleri hizalayın."
+        f"{extra}\n\n"
+        "### Sonraki Adım\n"
+        "Render öncesi `540p Taslak` ile hızlı kontrol alıp `1080p HD` çıktı üretin."
     )
 
 
 @router.post("/chat")
 async def assistant_chat(payload: AssistantChatRequest, request: Request) -> dict[str, object]:
-    """Hustler AI sohbet ve canlı sistem analizi uç noktası (Gemini 2.5 Flash / Groq / Yerel Analizör)."""
+    """Hustler AI sohbet ve akıllı model yönlendirme uç noktası."""
     snapshot = await _collect_system_snapshot(request, payload.channel_id)
     prompt = _build_assistant_prompt(payload, snapshot)
     llm = _resolve_chat_llm(request)
-    provider = "hustler-local-analyzer"
-    reply = ""
+    gemini_key = (getattr(llm, "api_key", "") or "").strip() or _resolve_env_key("GEMINI_API_KEY")
+    groq_key = _resolve_env_key("GROQ_API_KEY")
 
-    if llm is not None:
-        try:
-            res = await llm.generate_text(prompt)
-            reply = _sanitize_assistant_reply(res.text)
-            provider = "gemini-2.5-flash" if llm.api_key else "groq-llama3"
-        except Exception as exc:
-            logger.warning("Hustler AI harici model çağrısı yedek analizöre geçti", error=str(exc))
-
-    if not reply:
-        reply = _sanitize_assistant_reply(_build_local_assistant_reply(payload, snapshot))
+    raw_reply, provider, routed_mode = await execute_routed_chat(
+        prompt=prompt,
+        model_mode=payload.model_mode,
+        detail_level=payload.detail_level,
+        message=payload.message,
+        gemini_key=gemini_key,
+        groq_key=groq_key,
+        local_reply_fn=lambda: _build_local_assistant_reply(payload, snapshot),
+        llm=llm,
+    )
+    reply = _sanitize_assistant_reply(raw_reply)
 
     return {
         "reply": reply,
         "provider": provider,
+        "routed_mode": routed_mode,
+        "available_modes": list(AVAILABLE_MODES),
+        "followups": _suggest_assistant_followups(payload),
         "system_summary": {
             "total_channels": snapshot.get("total_channels", 0),
             "total_scripts": snapshot.get("total_scripts", 0),

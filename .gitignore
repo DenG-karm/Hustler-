@@ -50,3 +50,13 @@ assets/sfx/
 
 cache_audio/
 renders/
+
+# Graphify çıktıları ve medya önbelleği
+graphify-out/
+.graphify/
+graph.json
+graph.html
+GRAPH_REPORT.md
+cache_media/
+assets/channels/
+media/

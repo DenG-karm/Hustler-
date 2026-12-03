@@ -2,8 +2,8 @@ import { useMemo, useState, type FC } from 'react'
 import type { ChannelAnalytics, RealVideoItem } from '../../../store/flowTypes'
 import { formatCount } from '../channelMetadata'
 
-const BOX = 'p-5 rounded-2xl border border-[#E2E8F0] bg-white shadow-xs space-y-3 h-full flex flex-col justify-between'
-const B_SEP = 'border-b border-[#E2E8F0]'
+const BOX = 'ch-cbox'
+const B_SEP = 'ch-chd'
 
 interface DurationBucket {
   id: string
@@ -59,7 +59,7 @@ export const DurationBracketChart: FC<{ videos: RealVideoItem[] }> = ({ videos }
 
   if (!hasAny) {
     return (
-      <div className={`${BOX} items-center justify-center min-h-[240px] text-center`}>
+      <div className={`${BOX} ch-cemp !min-h-[240px]`}>
         <div className="space-y-1">
           <p className="text-xs text-zinc-500 font-semibold">Süre Aralığına Göre Performans</p>
           <p className="text-[11px] text-zinc-400">Süre ve izlenme verisi olan video/Shorts bulunmuyor.</p>
@@ -70,13 +70,13 @@ export const DurationBracketChart: FC<{ videos: RealVideoItem[] }> = ({ videos }
 
   return (
     <div className={BOX}>
-      <div className={`flex items-center justify-between ${B_SEP} pb-2.5 gap-2`}>
+      <div className={B_SEP}>
         <div>
           <h3 className="text-sm font-semibold text-[#07090E]">Süre Aralığı Verimliliği</h3>
           <p className="text-[11px] text-zinc-500">Kısa/uzun süreye göre ortalama izlenme</p>
         </div>
         {best && (
-          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-[#EEF2F6] text-[#0A192F] border-[#CBD5E1] shrink-0">
+          <span className="ch-cpill border bg-[#EEF2F6] text-[#0A192F] border-[#CBD5E1]">
             En Güçlü: {best.label}
           </span>
         )}
@@ -133,7 +133,7 @@ export const DurationBracketChart: FC<{ videos: RealVideoItem[] }> = ({ videos }
         </svg>
 
         {hovered && hovered.count > 0 && (
-          <div className="absolute top-1 right-2 p-2 rounded-xl bg-[#07090E] text-white shadow-lg text-xs pointer-events-none z-10">
+          <div className="ch-tip">
             <p className="text-[11px] font-semibold">{hovered.label} • {hovered.hint}</p>
             <div className="flex justify-between gap-4 text-[10px] font-mono pt-0.5">
               <span>Ort: {formatCount(hovered.avgViews)}</span>
@@ -143,7 +143,7 @@ export const DurationBracketChart: FC<{ videos: RealVideoItem[] }> = ({ videos }
         )}
       </div>
 
-      <div className="flex items-center justify-between pt-2 border-t border-[#E2E8F0] text-[11px] text-zinc-500 font-mono">
+      <div className="ch-cft">
         <span>Shorts Kurgusu vs Yatay Video</span>
         <span>{videos.length} İçerik Analiz Edildi</span>
       </div>
@@ -169,7 +169,7 @@ export const PerformanceBenchSummaryChart: FC<{ analytics: ChannelAnalytics }> =
 
   if (!summary.sample_count) {
     return (
-      <div className={`${BOX} items-center justify-center min-h-[240px] text-center`}>
+      <div className={`${BOX} ch-cemp !min-h-[240px]`}>
         <div className="space-y-1">
           <p className="text-xs text-zinc-500 font-semibold">Eşik &amp; Çarpım Özeti</p>
           <p className="text-[11px] text-zinc-400">Özet metrikler için örneklem verisi bekleniyor.</p>
@@ -180,12 +180,12 @@ export const PerformanceBenchSummaryChart: FC<{ analytics: ChannelAnalytics }> =
 
   return (
     <div className={BOX}>
-      <div className={`flex items-center justify-between ${B_SEP} pb-2.5 gap-2`}>
+      <div className={B_SEP}>
         <div>
           <h3 className="text-sm font-semibold text-[#07090E]">Eşik &amp; Performans Dağılımı</h3>
           <p className="text-[11px] text-zinc-500">Taban, medyan, format ortalaması ve tavan kıyaslaması</p>
         </div>
-        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/10 text-emerald-700 shrink-0">
+        <span className="ch-cpill bg-emerald-500/10 text-emerald-700">
           Tavan/Medyan: {skewRatio}x
         </span>
       </div>
@@ -195,11 +195,11 @@ export const PerformanceBenchSummaryChart: FC<{ analytics: ChannelAnalytics }> =
           const pct = Math.max(r.value > 0 ? 5 : 0, Math.round((r.value / maxVal) * 100))
           return (
             <div key={r.label} className="space-y-1">
-              <div className="flex items-center justify-between text-[11px] font-mono">
+              <div className="st-row text-[11px] font-mono">
                 <span className="font-semibold text-[#334155]">{r.label}</span>
                 <span className="font-bold text-[#07090E]">{formatCount(r.value)}</span>
               </div>
-              <div className="w-full h-2 rounded-full bg-[#EEF2F6] overflow-hidden">
+              <div className="ch-bar">
                 <div style={{ width: `${pct}%` }} className={`h-full rounded-full ${r.tone}`} />
               </div>
             </div>
@@ -207,7 +207,7 @@ export const PerformanceBenchSummaryChart: FC<{ analytics: ChannelAnalytics }> =
         })}
       </div>
 
-      <div className="flex items-center justify-between pt-2 border-t border-[#E2E8F0] text-[11px] text-zinc-500 font-mono">
+      <div className="ch-cft">
         <span>Medyan: {summary.median_views_formatted}</span>
         <span>Örneklem: {summary.sample_count} İçerik</span>
       </div>

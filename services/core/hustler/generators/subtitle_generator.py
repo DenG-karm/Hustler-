@@ -19,6 +19,11 @@ STUDIO_FONTS: dict[str, str] = {
 STUDIO_SIZES: dict[str, int] = {"sm": 60, "md": 76, "lg": 92, "xl": 112}
 
 
+def tr_upper(text: str) -> str:
+    """Türkçe kurallarına göre (i->İ, ı->I) büyük harfe çevirir."""
+    return text.replace("i", "İ").replace("ı", "I").upper()
+
+
 def hex_to_ass_color(color: str) -> str:
     """'#RRGGBB' değerini ASS '&H00BBGGRR&' biçimine çevirir."""
     h = color.lstrip("#")
@@ -120,19 +125,39 @@ def word_timings_from_slots(
 
 
 def _group_words_for_cues(words: List[WordTiming], words_per_cue: int) -> list[list[WordTiming]]:
-    if words_per_cue > 1:
-        sz = max(2, min(4, words_per_cue))
-        return [list(words[i : i + sz]) for i in range(0, len(words), sz)]
+    if words_per_cue == 1:
+        return [[w] for w in words]
+    limit = max(2, min(4, words_per_cue)) if words_per_cue > 1 else 6
     groups: list[list[WordTiming]] = []
     cur: list[WordTiming] = []
     for w in words:
+        if cur and (w.start_ms - cur[-1].end_ms) >= 220:
+            groups.append(cur)
+            cur = []
         cur.append(w)
-        if w.word.endswith((".", "!", "?")) or len(cur) >= 7:
+        if w.word.endswith((".", "!", "?")) or len(cur) >= limit:
             groups.append(cur)
             cur = []
     if cur:
         groups.append(cur)
     return groups
+
+
+def cues_from_word_timings(words: List[WordTiming], words_per_cue: int = 2) -> list[dict[str, object]]:
+    """WordTiming listesini milisaniye uyumlu kelime zamanlı cue sözlüklerine dönüştürür."""
+    if not words:
+        return []
+    return [
+        {
+            "index": idx + 1,
+            "start_sec": round(grp[0].start_ms / 1000.0, 3),
+            "end_sec": round(grp[-1].end_ms / 1000.0, 3),
+            "text": " ".join(w.word for w in grp),
+            "words": [{"w": w.word, "s": round(w.start_ms / 1000.0, 3), "e": round(w.end_ms / 1000.0, 3)} for w in grp],
+        }
+        for idx, grp in enumerate(_group_words_for_cues(words, words_per_cue))
+        if grp
+    ]
 
 
 class AssDocument:
@@ -167,7 +192,7 @@ class AssDocument:
         events: list[str] = []
         hi = style.active_color or style.highlight_color
         for w in words:
-            text = w.word.upper() if style.uppercase else w.word
+            text = tr_upper(w.word) if style.uppercase else w.word
             text_with_fx = f"{{{pos_tag}\\c{hi}}}{text}"
             events.append(f"Dialogue: 0,{cls.ms_to_ass_time(w.start_ms)},{cls.ms_to_ass_time(w.end_ms)},Default,,0,0,0,,{text_with_fx}")
         return events
@@ -182,7 +207,7 @@ class AssDocument:
                 end_ms = max(active_word.start_ms + 40, end_ms)
                 parts: list[str] = []
                 for idx, item in enumerate(grp):
-                    txt = item.word.upper() if style.uppercase else item.word
+                    txt = tr_upper(item.word) if style.uppercase else item.word
                     col = hi if idx == active_idx else style.primary_color
                     prefix = pos_tag if idx == 0 else ""
                     parts.append(f"{{{prefix}\\c{col}}}{txt}")

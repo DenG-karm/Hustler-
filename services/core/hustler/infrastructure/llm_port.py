@@ -7,6 +7,7 @@ from tenacity import retry, wait_exponential, stop_after_attempt, retry_if_excep
 logger = structlog.get_logger()
 
 GEMINI_MODEL = "gemini-2.5-flash"
+GROQ_MODEL = "llama-3.3-70b-versatile"
 _ERROR_BODY_LIMIT = 500
 
 
@@ -76,14 +77,21 @@ class LLMPort:
         retry=retry_if_exception(_should_retry_error),
         reraise=True,
     )
-    async def _execute_network_request(self, prompt: str) -> LLMResponse:
+    async def _execute_network_request(
+        self, prompt: str, model_override: str | None = None
+    ) -> LLMResponse:
         """Gerçek ağ isteği (Tenacity ile korunur)"""
         payload = {
             "contents": [{"parts": [{"text": prompt}]}]
         }
-        
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model_override}:generateContent"
+            if model_override
+            else self.endpoint
+        )
+
         resp = await self.client.post(
-            self.endpoint,
+            url,
             json=payload,
             headers={"x-goog-api-key": self.api_key},
         )
@@ -109,11 +117,13 @@ class LLMPort:
         retry=retry_if_exception(_should_retry_error),
         reraise=True,
     )
-    async def _execute_groq_fallback(self, prompt: str, api_key: str) -> LLMResponse:
-        """Groq API'ye (Llama 3) fallback isteği (Tenacity ile korunur)"""
+    async def _execute_groq_fallback(
+        self, prompt: str, api_key: str, model_override: str | None = None
+    ) -> LLMResponse:
+        """Groq API'ye (Llama 3.3) fallback isteği (Tenacity ile korunur)"""
         endpoint = "https://api.groq.com/openai/v1/chat/completions"
         payload = {
-            "model": "llama3-8b-8192",
+            "model": model_override or GROQ_MODEL,
             "messages": [
                 {"role": "system", "content": "Sen yaratıcı bir senaryo yazarısın. Çıktıların KESİNLİKLE saf JSON olmalıdır. Markdown veya ekstra metin kullanma."},
                 {"role": "user", "content": prompt}
@@ -139,17 +149,23 @@ class LLMPort:
         
         return LLMResponse(text, prompt_tokens, completion_tokens, total_tokens)
 
-    async def generate_text(self, prompt: str) -> LLMResponse:
+    async def generate_text(
+        self, prompt: str, model_override: str | None = None
+    ) -> LLMResponse:
         """
         Dışarıya açık ana metod.
         Fail-Fast mantığı gereği, ağ isteğine çıkmadan önce bütçeyi (Maliyet Defteri) kontrol eder.
         """
-        # 1. Ön Kesici (Pre-flight check)
         self.ledger.check_budget()
-
-        # 2. Ağ İsteği (Retry mekanizmalı) ve Groq Fallback
         groq_key = os.environ.get("GROQ_API_KEY")
-        if not self.api_key and groq_key:
+
+        if model_override and model_override.startswith("llama"):
+            if not groq_key:
+                raise RuntimeError("GROQ_API_KEY not configured")
+            response = await self._execute_groq_fallback(prompt, groq_key, model_override=model_override)
+        elif model_override:
+            response = await self._execute_network_request(prompt, model_override=model_override)
+        elif not self.api_key and groq_key:
             response = await self._execute_groq_fallback(prompt, groq_key)
         else:
             try:
@@ -164,13 +180,11 @@ class LLMPort:
                 )
                 response = await self._execute_groq_fallback(prompt, groq_key)
 
-        # 3. Maliyet Defterine İşle
         self.ledger.add_usage(response.total_tokens)
-        
-        logger.info("llm_call_success", 
-            tokens_used=response.total_tokens, 
+        logger.info(
+            "llm_call_success",
+            tokens_used=response.total_tokens,
             ledger_total=self.ledger.current_usage,
-            budget_limit=self.ledger.max_tokens
+            budget_limit=self.ledger.max_tokens,
         )
-        
         return response

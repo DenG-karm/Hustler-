@@ -1,25 +1,20 @@
-"""Stüdyo şablonu için 4-katmanlı slot, BGM, geçiş SFX ve altyazı maskesi derleyicisi.
-
-B-Roll modu: slot klipleri sırayla birleşir, slot geçişleri xfade ile uygulanır.
-Blueprint modu: referans video tabandır, medyası olan slotlar kendi zaman aralıklarında üstüne biner.
-"""
+"""Stüdyo şablonu için 4-katmanlı B-Roll slot, klip sesi, BGM ve altyazı maskesi derleyicisi."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path, PurePath
 import shutil
 import subprocess
 from typing import Literal
 
 from services.core.hustler.domain.models.profile import RenderProfile
-from services.core.hustler.generators.ffmpeg_compiler import (
-    DRAFT_ENCODER,
-    SOFTWARE_ENCODER,
-    VIDEO_ENCODER_ARGS,
-)
+from services.core.hustler.generators.ffmpeg_compiler import DRAFT_ENCODER, SOFTWARE_ENCODER, VIDEO_ENCODER_ARGS
 from services.core.hustler.generators.graph_validator import GraphValidator
-from services.core.hustler.generators.sfx_synthesizer import ensure_sfx_pack
+from services.core.hustler.generators.timeline_audio import add_broll_clip_audio
+from services.core.hustler.infrastructure.win_proc import win_popen_kwargs
+from services.core.hustler.services.caption_band_detector import build_caption_cleanup_steps
 
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
 MIN_CLIP_SEC = 0.5
@@ -61,6 +56,35 @@ EQ_MAP: dict[str, str] = {
 Mode = Literal["blueprint", "broll"]
 
 
+def clamp_int_range(raw: object, lo: int, hi: int, default: int) -> int:
+    """Tamsayı alanı güvenli şekilde [lo, hi] aralığına sıkıştırır."""
+    if isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw) if isinstance(raw, (int, float)) else float(str(raw))
+        if not math.isfinite(val):
+            return default
+        return max(lo, min(hi, int(round(val))))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def clamp_crop_x(raw: object) -> int:
+    """Kadraj odak yüzdesini güvenli şekilde [0, 100] aralığına sıkıştırır."""
+    return clamp_int_range(raw, 0, 100, 50)
+
+
+def clamp_clip_speed(raw: object) -> float:
+    """Klip oynatma hızını güvenli şekilde [0.5, 2.0] aralığına sıkıştırır."""
+    if isinstance(raw, bool):
+        return 1.0
+    try:
+        val = float(raw) if isinstance(raw, (int, float)) else float(str(raw))
+        return max(0.5, min(2.0, round(val, 2))) if math.isfinite(val) else 1.0
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+
+
 @dataclass(frozen=True)
 class SlotClip:
     start_sec: float
@@ -75,10 +99,41 @@ class SlotClip:
     sfx: str = "none"
     sfx_volume: float = 0.8
     media_offset_sec: float = 0.0
+    crop_x: int = 50
+    source_start_sec: float = 0.0
+    source_end_sec: float = 0.0
+    scale: int = 100
+    crop_y: int = 50
+    clip_speed: float = 1.0
+    clip_volume: int = 100
 
     @property
     def duration(self) -> float:
         return max(MIN_CLIP_SEC, round(self.end_sec - self.start_sec, 3))
+
+
+def slot_clip_from_dict(s: dict[str, object], fallback_sec: float, valid_layouts: frozenset[str]) -> SlotClip:
+    return SlotClip(
+        start_sec=float(str(s.get("start_sec", 0.0))),
+        end_sec=float(str(s.get("end_sec", fallback_sec))),
+        layout=str(s.get("layout")) if s.get("layout") in valid_layouts else "fullscreen",
+        transition=str(s.get("transition") or "crossfade"),
+        motion=str(s.get("motionEffect") or "none"),
+        keep_template_audio=s.get("keepTemplateAudio") is not False,
+        fit_mode="contain" if s.get("fitMode") == "contain" else "cover",
+        media=(str(s.get("media_path") or ""),) if str(s.get("media_path") or "") else (),
+        media_b=str(s.get("media_path_b") or ""),
+        sfx=str(s.get("sfx") or "none"),
+        sfx_volume=float(str(s.get("sfxVolume", 0.8))),
+        media_offset_sec=max(0.0, float(str(s.get("mediaOffsetSec", 0.0)))),
+        crop_x=clamp_crop_x(s.get("cropX", 50)),
+        source_start_sec=max(0.0, float(str(s.get("source_start_sec", 0.0)))),
+        source_end_sec=max(0.0, float(str(s.get("source_end_sec", 0.0)))),
+        scale=clamp_int_range(s.get("scale", 100), 100, 220, 100),
+        crop_y=clamp_crop_x(s.get("cropY", 50)),
+        clip_speed=clamp_clip_speed(s.get("clipSpeed", 1.0)),
+        clip_volume=clamp_int_range(s.get("clipVolume", 100), 0, 150, 100),
+    )
 
 
 @dataclass(frozen=True)
@@ -99,7 +154,12 @@ class AudioMixSpec:
     bgm_fade_in: float = 0.4
     bgm_fade_out: float = 0.8
     mask_source_caption: bool = False
+    mask_mode: str = "delogo"
     caption_y_pct: int = 78
+    mask_x_pct: int | None = None
+    mask_w_pct: int | None = None
+    mask_y_pct: int | None = None
+    mask_height_pct: int | None = None
 
 
 def _speed_params(speed: float) -> tuple[float, bool]:
@@ -111,7 +171,6 @@ def _speed_params(speed: float) -> tuple[float, bool]:
 class _Plan:
     inputs: list[str] = field(default_factory=list)
     filters: list[str] = field(default_factory=list)
-    base_idx: int = -1
 
     def add_input(self, path: str, length: float, fps: int, offset_sec: float = 0.0) -> int:
         is_img = PurePath(path).suffix.lower() in IMAGE_SUFFIXES
@@ -135,12 +194,9 @@ def escape_ass_path(path: str) -> str:
     if "\x00" in path or "\r" in path or "\n" in path:
         raise ValueError("Geçersiz altyazı dosya yolu")
     escaped = path.replace("\\", "/")
-    escaped = escaped.replace(":", r"\:")
-    escaped = escaped.replace("'", r"\'")
-    escaped = escaped.replace(";", r"\;")
-    escaped = escaped.replace(",", r"\,")
-    escaped = escaped.replace("[", r"\[")
-    return escaped.replace("]", r"\]")
+    for ch in (":", "'", ";", ",", "[", "]"):
+        escaped = escaped.replace(ch, f"\\{ch}")
+    return escaped
 
 
 def has_audio_stream(path: str) -> bool:
@@ -150,7 +206,7 @@ def has_audio_stream(path: str) -> bool:
         return False
     res = subprocess.run(
         [ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
-        capture_output=True, text=True, timeout=15, check=False,
+        capture_output=True, text=True, timeout=15, check=False, **win_popen_kwargs(),
     )
     return res.stdout.strip() == "audio"
 
@@ -162,17 +218,54 @@ class TimelineCompiler:
         self.fps = fps
         self.encoder = encoder if encoder in VIDEO_ENCODER_ARGS else (DRAFT_ENCODER if draft else SOFTWARE_ENCODER)
 
-    def _fit(self, src: str, w: int, h: int, fit_mode: str = "cover") -> str:
+    def _fit(self, src: str, w: int, h: int, fit_mode: str = "cover", crop_x: int = 50, crop_y: int = 50, scale: int = 100) -> str:
+        cx, cy = clamp_crop_x(crop_x), clamp_crop_x(crop_y)
+        sc = clamp_int_range(scale, 100, 220, 100)
+        sw, sh = max(w, int(round(w * sc / 100.0))), max(h, int(round(h * sc / 100.0)))
         if fit_mode == "contain":
-            return (
-                f"{src}scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#07090E,setsar=1,fps={self.fps}"
-            )
-        return f"{src}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={self.fps}"
+            if sc <= 100:
+                return f"{src}scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#07090E,setsar=1,fps={self.fps}"
+            return f"{src}scale={sw}:{sh}:force_original_aspect_ratio=decrease,pad=max(iw\\,{w}):max(ih\\,{h}):(ow-iw)/2:(oh-ih)/2:color=#07090E,crop={w}:{h}:(iw-ow)*{cx / 100:.2f}:(ih-oh)*{cy / 100:.2f},setsar=1,fps={self.fps}"
+        if cx == 50 and cy == 50:
+            crop_expr = f"crop={w}:{h}"
+        elif cy == 50:
+            crop_expr = f"crop={w}:{h}:(iw-ow)*{cx / 100:.2f}:(ih-oh)/2"
+        else:
+            crop_expr = f"crop={w}:{h}:(iw-ow)*{cx / 100:.2f}:(ih-oh)*{cy / 100:.2f}"
+        return f"{src}scale={sw}:{sh}:force_original_aspect_ratio=increase,{crop_expr},setsar=1,fps={self.fps}"
 
-    def _motion(self, motion: str, w: int, h: int) -> str:
+    def _fit_contain(self, plan: _Plan, in_idx: int, w: int, h: int, crop_x: int = 50, crop_y: int = 50, scale: int = 100) -> str:
+        cx, cy = clamp_crop_x(crop_x), clamp_crop_x(crop_y)
+        sc = clamp_int_range(scale, 100, 220, 100)
+        plan.filters.append(f"[{in_idx}:v]split=2[bg_{in_idx}][fg_{in_idx}]")
+        plan.filters.append(
+            f"[bg_{in_idx}]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=24:2,eq=brightness=-0.22[bgf_{in_idx}]"
+        )
+        if sc <= 100:
+            plan.filters.append(f"[fg_{in_idx}]scale={w}:{h}:force_original_aspect_ratio=decrease[fgf_{in_idx}]")
+        else:
+            sw, sh = max(w, int(round(w * sc / 100.0))), max(h, int(round(h * sc / 100.0)))
+            plan.filters.append(
+                f"[fg_{in_idx}]scale={sw}:{sh}:force_original_aspect_ratio=decrease,crop=min(iw\\,{w}):min(ih\\,{h}):(iw-ow)*{cx / 100:.2f}:(ih-oh)*{cy / 100:.2f}[fgf_{in_idx}]"
+            )
+        return f"[bgf_{in_idx}][fgf_{in_idx}]overlay=(W-w)/2:(H-h)/2,setsar=1,fps={self.fps}"
+
+    def _fit_clip_src(self, plan: _Plan, path: str, length: float, w: int, h: int, slot: SlotClip) -> str:
+        is_img = PurePath(path).suffix.lower() in IMAGE_SUFFIXES
+        c_spd, has_c_spd = _speed_params(slot.clip_speed)
+        in_len = round(length * c_spd, 3) if (not is_img and has_c_spd) else length
+        in_idx = plan.add_input(path, in_len, self.fps, slot.media_offset_sec)
+        if slot.fit_mode == "contain":
+            base = self._fit_contain(plan, in_idx, w, h, slot.crop_x, slot.crop_y, slot.scale)
+        else:
+            base = self._fit(f"[{in_idx}:v]", w, h, slot.fit_mode, slot.crop_x, slot.crop_y, slot.scale)
+        return f"{base},setpts=PTS/{c_spd:.3f},fps={self.fps},trim=duration={length:.3f},setpts=PTS-STARTPTS" if (not is_img and has_c_spd) else base
+
+    def _motion(self, motion: str, w: int, h: int, is_img: bool = True) -> str:
         if motion in EQ_MAP:
             return "," + EQ_MAP[motion]
+        if not is_img:
+            return ""
         spec = ZOOMPAN_MAP.get(motion)
         if spec is None:
             return ""
@@ -186,16 +279,8 @@ class TimelineCompiler:
         w, half = self.width, self.height // 2
         path_a = slot.media[0] if slot.media else ""
         path_b = slot.media_b or (slot.media[1] if len(slot.media) > 1 else "")
-        top = (
-            self._fit(f"[{plan.add_input(path_a, length, self.fps, slot.media_offset_sec)}:v]", w, half, slot.fit_mode)
-            if path_a
-            else self._black(w, half, length)
-        )
-        bottom = (
-            self._fit(f"[{plan.add_input(path_b, length, self.fps, slot.media_offset_sec)}:v]", w, half, slot.fit_mode)
-            if path_b
-            else self._black(w, half, length)
-        )
+        top = self._fit_clip_src(plan, path_a, length, w, half, slot) if path_a else self._black(w, half, length)
+        bottom = self._fit_clip_src(plan, path_b, length, w, half, slot) if path_b else self._black(w, half, length)
         plan.filters += [f"{top}[{out}t]", f"{bottom}[{out}b]", f"[{out}t][{out}b]vstack=inputs=2,format=yuv420p[{out}]"]
         return out
 
@@ -204,13 +289,15 @@ class TimelineCompiler:
         w, h, out = self.width, self.height, f"c{idx}"
         if slot.layout == "split_vertical":
             return self._split_clip(plan, slot, out, length)
-        refs = [plan.add_input(p, length, self.fps, slot.media_offset_sec) for p in slot.media[:1]]
-        base = self._fit(f"[{refs[0]}:v]", w, h, slot.fit_mode) if refs else self._black(w, h, length)
+        path_a = slot.media[0] if slot.media else ""
+        is_img = bool(path_a) and PurePath(path_a).suffix.lower() in IMAGE_SUFFIXES
+        base = self._fit_clip_src(plan, path_a, length, w, h, slot) if path_a else self._black(w, h, length)
+        motion_fx = self._motion(slot.motion, w, h, is_img=is_img)
         if slot.layout == "center_overlay":
             card = "drawbox=x=iw*0.075:y=ih*0.4:w=iw*0.85:h=ih*0.2:color=black@0.8:t=fill,drawbox=x=iw*0.075:y=ih*0.4:w=iw*0.85:h=ih*0.2:color=white@0.25:t=3"
-            plan.filters.append(f"{base},boxblur=20:2,eq=brightness=-0.25,{card},format=yuv420p[{out}]")
+            plan.filters.append(f"{base},boxblur=20:2,eq=brightness=-0.25,{card}{motion_fx},format=yuv420p[{out}]")
         else:
-            plan.filters.append(f"{base}{self._motion(slot.motion, w, h)},format=yuv420p[{out}]")
+            plan.filters.append(f"{base}{motion_fx},format=yuv420p[{out}]")
         return out
 
     def _broll(self, plan: _Plan, slots: list[SlotClip]) -> str:
@@ -225,31 +312,10 @@ class TimelineCompiler:
             acc, acc_len = out, acc_len + lengths[i] - td
         return acc
 
-    def _blueprint(self, plan: _Plan, slots: list[SlotClip], base: str, total: float) -> str:
-        base_idx = plan.add_input(base, total, self.fps)
-        plan.base_idx = base_idx
-        plan.filters.append(f"{self._fit(f'[{base_idx}:v]', self.width, self.height)},format=yuv420p[bg]")
-        acc = "bg"
-        for i, s in enumerate(slots):
-            if not s.media and not s.media_b:
-                continue
-            clip = self._clip(plan, s, i, s.duration)
-            shifted, out = f"s{i}", f"o{i}"
-            plan.filters.append(f"[{clip}]setpts=PTS-STARTPTS+{s.start_sec:.3f}/TB[{shifted}]")
-            plan.filters.append(
-                f"[{acc}][{shifted}]overlay=enable='between(t,{s.start_sec:.3f},{s.end_sec:.3f})':eof_action=pass[{out}]"
-            )
-            acc = out
-        return acc
-
     def _add_template_audio(self, plan: _Plan, mix: AudioMixSpec, slots: list[SlotClip], fmt: str) -> str | None:
-        if not mix.template_available or plan.base_idx < 0:
+        if not mix.template_available:
             return None
-        muted = "+".join(f"between(t,{s.start_sec:.3f},{s.end_sec:.3f})" for s in slots if not s.keep_template_audio)
-        gate = f",volume='if({muted},0,1)':eval=frame" if muted else ""
-        vocal_cut = ",pan=stereo|c0=c0-c1|c1=c1-c0,highpass=f=120" if mix.suppress_vocals else ""
-        plan.filters.append(f"[{plan.base_idx}:a]volume={mix.template_volume:.2f}{gate}{vocal_cut},{fmt}[tpl]")
-        return "tpl"
+        return add_broll_clip_audio(plan.inputs, plan.filters, slots, mix, fmt, has_audio_stream, IMAGE_SUFFIXES, _speed_params)
 
     def _add_bgm_audio(self, plan: _Plan, mix: AudioMixSpec, total_sec: float, fmt: str) -> str | None:
         if not mix.bgm_path or mix.bgm_volume <= 0.0 or not Path(mix.bgm_path).is_file():
@@ -265,33 +331,16 @@ class TimelineCompiler:
         plan.filters.append(f"[{bgm_idx}:a]{','.join(parts)}[bgm]")
         return "bgm"
 
-    def _add_sfx_branches(self, plan: _Plan, mix: AudioMixSpec, slots: list[SlotClip], fmt: str) -> list[str]:
-        candidates = [s for s in slots if s.start_sec > 0.0 and s.sfx and s.sfx != "none"]
-        if not candidates or mix.sfx_volume <= 0.0:
-            return []
-        pack = ensure_sfx_pack()
-        labels: list[str] = []
-        for idx, slot in enumerate(candidates):
-            wav = pack.get(slot.sfx)
-            if wav is None or not wav.is_file():
-                continue
-            sfx_idx = plan.input_count()
-            plan.inputs.extend(["-i", wav.as_posix()])
-            delay_ms = max(0, int(round(slot.start_sec * 1000)))
-            vol = max(0.0, min(2.0, slot.sfx_volume * mix.sfx_volume))
-            lbl = f"sfx{idx}"
-            plan.filters.append(f"[{sfx_idx}:a]adelay={delay_ms}|{delay_ms},volume={vol:.2f},{fmt}[{lbl}]")
-            labels.append(lbl)
-        return labels
-
     def _mix_bed_and_voice(
-        self, plan: _Plan, voice_idx: int, mix: AudioMixSpec, tpl_lbl: str | None, bgm_lbl: str | None, fmt: str
+        self, plan: _Plan, voice_idx: int, mix: AudioMixSpec, tpl_lbl: str | None, bgm_lbl: str | None, fmt: str, total_sec: float = 0.0
     ) -> str:
         beds = [lbl for lbl in (tpl_lbl, bgm_lbl) if lbl is not None]
-        voice_chain = f"[{voice_idx}:a]volume={mix.voice_volume:.2f},{fmt}"
         if not beds:
+            voice_chain = f"[{voice_idx}:a]volume={mix.voice_volume:.2f},{fmt}"
             plan.filters.append(f"{voice_chain}[premix]")
             return "premix"
+        apad_part = f",apad=whole_dur={total_sec:.3f}" if total_sec > 0.0 else ""
+        voice_chain = f"[{voice_idx}:a]volume={mix.voice_volume:.2f},{fmt}{apad_part}"
         if len(beds) == 2:
             plan.filters.append(f"[{beds[0]}][{beds[1]}]amix=inputs=2:duration=longest:dropout_transition=0,volume=2[bed]")
             bed_ref = "[bed]"
@@ -314,62 +363,47 @@ class TimelineCompiler:
         fmt = "aformat=sample_rates=44100:channel_layouts=stereo"
         tpl_lbl = self._add_template_audio(plan, mix, slots, fmt)
         bgm_lbl = self._add_bgm_audio(plan, mix, total_sec, fmt)
-        sfx_lbls = self._add_sfx_branches(plan, mix, slots, fmt)
 
-        if tpl_lbl is None and bgm_lbl is None and not sfx_lbls:
+        if tpl_lbl is None and bgm_lbl is None:
             if mix.voice_volume == 1.0 and not has_spd:
                 return f"{voice_idx}:a"
             af = ([f"volume={mix.voice_volume:.2f}"] if mix.voice_volume != 1.0 else []) + ([f"atempo={spd:.2f}"] if has_spd else [])
             plan.filters.append(f"[{voice_idx}:a]{','.join(af)}[aout]")
             return "[aout]"
 
-        base_mix = self._mix_bed_and_voice(plan, voice_idx, mix, tpl_lbl, bgm_lbl, fmt)
+        base_mix = self._mix_bed_and_voice(plan, voice_idx, mix, tpl_lbl, bgm_lbl, fmt, total_sec)
         tempo_sfx = f",atempo={spd:.2f}" if has_spd else ""
-        if not sfx_lbls:
-            plan.filters.append(f"[{base_mix}]anull{tempo_sfx}[aout]" if has_spd else f"[{base_mix}]acopy[aout]")
-            return "[aout]"
-        all_inputs = f"[{base_mix}]" + "".join(f"[{lbl}]" for lbl in sfx_lbls)
-        gain = 1.0 + len(sfx_lbls) * 0.2
-        plan.filters.append(
-            f"{all_inputs}amix=inputs={1 + len(sfx_lbls)}:duration=first:dropout_transition=0,volume={gain:.2f}{tempo_sfx}[aout]"
-        )
+        plan.filters.append(f"[{base_mix}]anull{tempo_sfx}[aout]" if has_spd else f"[{base_mix}]acopy[aout]")
         return "[aout]"
 
-    def _apply_video_post(self, plan: _Plan, last: str, ass_path: str, mode: Mode, base_video: str, mix: AudioMixSpec) -> None:
+    def _apply_video_post(self, plan: _Plan, last: str, ass_path: str, mix: AudioMixSpec) -> None:
         spd, has_spd = _speed_params(mix.speed)
         v_spd = f",setpts=PTS/{spd:.3f}" if has_spd else ""
-        mask_fx = ""
-        if mode == "blueprint" and base_video and mix.mask_source_caption:
-            y_norm = max(0.0, min(0.86, (max(10, min(95, int(mix.caption_y_pct))) / 100.0) - 0.07))
-            mask_fx = f"drawbox=x=0:y=ih*{y_norm:.3f}:w=iw:h=ih*0.14:color=black@0.86:t=fill,"
-        plan.filters.append(f"[{last}]{mask_fx}ass='{escape_ass_path(ass_path)}'{v_spd}[out_v]")
+        x_pct = mix.mask_x_pct if mix.mask_x_pct is not None else (0 if mix.mask_mode == "box" else 10)
+        w_pct = mix.mask_w_pct if mix.mask_w_pct is not None else (100 if mix.mask_mode == "box" else 80)
+        y_pct = mix.mask_y_pct if mix.mask_y_pct is not None else mix.caption_y_pct
+        h_pct = mix.mask_height_pct if mix.mask_height_pct is not None else 14
+        steps, vid_in = build_caption_cleanup_steps(last, mix.mask_source_caption, mix.mask_mode, x_pct, y_pct, w_pct, h_pct, self.width, self.height)
+        plan.filters.extend(steps)
+        plan.filters.append(f"[{vid_in}]ass='{escape_ass_path(ass_path)}'{v_spd}[out_v]")
 
     def build(
-        self,
-        slots: list[SlotClip],
-        audio_path: str,
-        ass_path: str,
-        output_path: str,
-        total_sec: float,
-        mode: Mode = "blueprint",
-        base_video: str = "",
-        mix: AudioMixSpec = AudioMixSpec(),
+        self, slots: list[SlotClip], audio_path: str, ass_path: str, output_path: str,
+        total_sec: float, mode: Mode = "broll", base_video: str = "", mix: AudioMixSpec = AudioMixSpec(),
     ) -> list[str]:
+        _ = (mode, base_video)
         if not slots:
             raise ValueError("En az bir slot gerekir.")
         plan = _Plan()
-        last = self._blueprint(plan, slots, base_video, total_sec) if (mode == "blueprint" and base_video) else self._broll(plan, slots)
-        self._apply_video_post(plan, last, ass_path, mode, base_video, mix)
+        last = self._broll(plan, slots)
+        self._apply_video_post(plan, last, ass_path, mix)
         plan.inputs.extend(["-i", audio_path])
         audio_map = self._audio(plan, plan.input_count() - 1, mix, slots, total_sec)
         GraphValidator.validate_graph(plan.filters, ["[out_v]", audio_map])
         spd, has_spd = _speed_params(mix.speed)
         out_sec = total_sec / spd if has_spd else total_sec
         return [
-            "ffmpeg", "-y", *plan.inputs,
-            "-filter_complex", ";".join(plan.filters),
-            "-map", "[out_v]", "-map", audio_map,
-            *VIDEO_ENCODER_ARGS[self.encoder],
-            "-c:a", "aac", "-b:a", "192k",
-            "-t", f"{out_sec:.3f}", output_path,
+            "ffmpeg", "-y", *plan.inputs, "-filter_complex", ";".join(plan.filters),
+            "-map", "[out_v]", "-map", audio_map, *VIDEO_ENCODER_ARGS[self.encoder],
+            "-c:a", "aac", "-b:a", "192k", "-t", f"{out_sec:.3f}", output_path,
         ]

@@ -18,6 +18,8 @@ from pathlib import Path
 import structlog
 from typing import Optional
 
+from services.core.hustler.infrastructure.win_proc import win_popen_kwargs
+
 logger = structlog.get_logger()
 
 
@@ -230,6 +232,7 @@ class AssetStateMachine:
                 *probe_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **win_popen_kwargs(),
             )
             stdout_b, stderr_b = await asyncio.wait_for(
                 proc.communicate(),

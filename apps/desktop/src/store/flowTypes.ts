@@ -6,24 +6,9 @@ import type { ConnectionStatePayload } from '../lib/events'
 import type { UIError } from '../lib/problemDetails'
 import type { ProxyResponse } from '../lib/ipc'
 
-export type FlowStep =
-  | 'TOPIC'
-  | 'TOP20'
-  | 'SCRIPT'
-  | 'AUDIO'
-  | 'ASSETS'
-  | 'PREVIEW'
-  | 'RENDER'
+export type FlowStep = 'TOPIC' | 'TOP20' | 'SCRIPT' | 'AUDIO' | 'ASSETS' | 'PREVIEW' | 'RENDER'
 
-export const FLOW_STEPS: readonly FlowStep[] = [
-  'TOPIC',
-  'TOP20',
-  'SCRIPT',
-  'AUDIO',
-  'ASSETS',
-  'PREVIEW',
-  'RENDER',
-] as const
+export const FLOW_STEPS: readonly FlowStep[] = ['TOPIC', 'TOP20', 'SCRIPT', 'AUDIO', 'ASSETS', 'PREVIEW', 'RENDER'] as const
 
 export type AppView = 'pipeline' | 'channels' | 'library' | 'settings' | 'templates'
 
@@ -41,6 +26,12 @@ export class InvalidStateTransitionError extends Error {
   }
 }
 
+export interface DiscoveryFilterOpts {
+  min_views?: number
+  min_likes?: number
+  shorts_only?: boolean
+}
+
 export interface DiscoveryItem {
   id?: string
   video_id?: string
@@ -49,6 +40,7 @@ export interface DiscoveryItem {
   description?: string
   score?: number
   view_count?: number
+  like_count?: number
   topic?: string
   duration?: number
   duration_text?: string
@@ -63,6 +55,7 @@ export interface VideoIdea {
   hook: string
   score: number
   viewCount?: number
+  likeCount?: number
   duration?: number
   durationText?: string
   format?: 'short' | 'video'
@@ -208,7 +201,7 @@ export interface FlowState {
   subscribeEvents: () => Promise<() => void>
 
   // IPC Tetikleyicileri (Zero-Network)
-  runDiscovery: (topicOverride?: string) => Promise<void>
+  runDiscovery: (topicOverride?: string, channelId?: string | null, opts?: DiscoveryFilterOpts) => Promise<void>
   fetchIdeasForTopic: () => Promise<void>
   generateScriptForIdea: () => Promise<void>
   generateAudioForScript: (voiceId?: string) => Promise<void>
@@ -218,8 +211,6 @@ export interface FlowState {
   pollJobStatus: () => Promise<void>
   rehydrateFromBackend: () => Promise<boolean>
   persistSessionToBackend: () => Promise<void>
-
-  // Kanal-Merkezli Mimari (Faz 2/2): Kanal Çalışma Alanı & Akış Köprüsü
   activeView: AppView
   channels: ChannelItem[]
   activeChannelId: string | null
@@ -235,10 +226,11 @@ export interface FlowState {
   createChannel: (payload: ChannelCreatePayload) => Promise<ChannelItem | null>
   deleteChannel: (id: string) => Promise<void>
   selectChannel: (id: string | null) => void
-  researchChannelContent: (channelId: string, query: string) => Promise<void>
+  researchChannelContent: (channelId: string, query: string, opts?: DiscoveryFilterOpts) => Promise<void>
   updateChannel: (channelId: string, patch: { name?: string; description?: string }) => Promise<boolean>
   updateChannelSummary: (channelId: string, aiSummary: string) => Promise<void>
-  fetchChannelLiveStats: (channelId: string, refresh?: boolean) => Promise<ChannelLiveStats | null>
+  fetchChannelLiveStats: (channelId: string, refresh?: boolean, silent?: boolean) => Promise<ChannelLiveStats | null>
+  refreshChannelInspirations: (channelId: string) => Promise<ChannelLiveStats | null>
   selectIdeaFromChannelAndStartFlow: (channelId: string, idea: DiscoveryItem | VideoIdea) => void
 }
 
@@ -254,25 +246,9 @@ export function createInitialAssetsData(): AssetsData {
   }
 }
 
-export function createInitialPreviewData(): PreviewData {
-  return {
-    previewUrl: null,
-    fps: 30,
-    resolution: '540x960',
-    isVerified: false,
-  }
-}
+export const createInitialPreviewData = (): PreviewData => ({ previewUrl: null, fps: 30, resolution: '540x960', isVerified: false })
 
-export function createInitialRenderData(): RenderData {
-  return {
-    jobId: null,
-    profile: 'DRAFT',
-    status: 'IDLE',
-    progress: 0,
-    outputPath: null,
-    error: null,
-  }
-}
+export const createInitialRenderData = (): RenderData => ({ jobId: null, profile: 'DRAFT', status: 'IDLE', progress: 0, outputPath: null, error: null })
 
 export function checkStepValidation(state: FlowState, step: FlowStep): { valid: boolean; reason?: string } {
   switch (step) {
@@ -371,74 +347,21 @@ export interface RealVideoItem {
   time_period?: 'month' | 'year' | 'all_time' | null
 }
 
-export interface TrendPoint {
-  index: number
-  id: string | null
-  title: string
-  type: string
-  view_count: number
-  view_count_formatted: string
-  rolling_avg: number
-  rolling_avg_formatted: string
-}
-
-export interface PieSlice {
-  type: string
-  label: string
-  color: string
-  count: number
-  total_views: number
-  total_views_formatted: string
-  percentage: number
-}
-
-export interface LineChartData {
-  points: TrendPoint[]
-  max_val: number
-  min_val: number
-  avg_val: number
-  avg_val_formatted: string
-  trend_direction: 'up' | 'down' | 'stable'
-}
-
-export interface OutlierItem {
-  id: string | null
-  title: string
-  type: string
-  view_count: number
-  view_count_formatted: string
-  multiplier: number
-  multiplier_formatted: string
-}
-
-export interface ViewTierItem {
-  label: string
-  count: number
-  percentage: number
-}
+export interface TrendPoint { index: number; id: string | null; title: string; type: string; view_count: number; view_count_formatted: string; rolling_avg: number; rolling_avg_formatted: string }
+export interface PieSlice { type: string; label: string; color: string; count: number; total_views: number; total_views_formatted: string; percentage: number }
+export interface LineChartData { points: TrendPoint[]; max_val: number; min_val: number; avg_val: number; avg_val_formatted: string; trend_direction: 'up' | 'down' | 'stable' }
+export interface OutlierItem { id: string | null; title: string; type: string; view_count: number; view_count_formatted: string; multiplier: number; multiplier_formatted: string }
+export interface ViewTierItem { label: string; count: number; percentage: number }
 
 export interface ChannelAnalytics {
   has_data: boolean
   line_chart: LineChartData
   videos_line_chart?: LineChartData
   shorts_line_chart?: LineChartData
-  pie_chart: {
-    slices: PieSlice[]
-    total_views: number
-    total_views_formatted: string
-  }
+  pie_chart: { slices: PieSlice[]; total_views: number; total_views_formatted: string }
   outliers?: OutlierItem[]
   view_tiers?: ViewTierItem[]
-  summary: {
-    median_views: number
-    median_views_formatted: string
-    max_views: number
-    max_views_formatted: string
-    min_views: number
-    total_views: number
-    total_views_formatted: string
-    sample_count: number
-  }
+  summary: { median_views: number; median_views_formatted: string; max_views: number; max_views_formatted: string; min_views: number; total_views: number; total_views_formatted: string; sample_count: number }
 }
 
 export interface ChannelLiveStats {
@@ -464,6 +387,8 @@ export interface ChannelLiveStats {
   analytics?: ChannelAnalytics
   is_live: boolean
   fetched_at: number
+  cached?: boolean
+  cached_at?: number
 }
 
 export interface ChannelItem {

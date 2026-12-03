@@ -1,6 +1,7 @@
 import time
 import asyncio
 from services.core.hustler.db import Database
+from services.core.hustler.infrastructure.win_proc import win_popen_kwargs
 
 async def detect_cuda() -> bool:
     """
@@ -13,7 +14,8 @@ async def detect_cuda() -> bool:
         proc = await asyncio.create_subprocess_exec(
             "nvidia-smi",
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+            stderr=asyncio.subprocess.PIPE,
+            **win_popen_kwargs(),
         )
         await asyncio.wait_for(proc.communicate(), timeout=2.0)
         return proc.returncode == 0
@@ -31,6 +33,7 @@ async def _run_ffmpeg(args: list[str], timeout: float) -> tuple[int, str]:
         "ffmpeg", "-hide_banner", *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
+        **win_popen_kwargs(),
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)

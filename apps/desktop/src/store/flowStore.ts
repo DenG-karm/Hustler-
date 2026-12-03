@@ -215,18 +215,35 @@ export const useFlowStore = create<FlowState>()((set, get, api) => ({
     ])
 
     // Tauri setup() aşamasında yayınlanan ilk hustler:connection_state olayı Webview yüklenmeden
-    // önce kaçırılmış olabileceği için aktif /health yoklaması ile bağlantıyı doğrula.
-    try {
-      const client = getIpcClient()
-      const healthResp = await client.proxyRequest('GET', '/health')
-      if (healthResp && healthResp.status === 200 && get().connectionState === 'connecting') {
-        set({ connectionState: 'connected', reconnectAttempt: 0 })
+    // önce kaçırılmış olabileceği için sessiz arka plan /health yoklaması ile bağlantıyı doğrula.
+    let healthTimer: ReturnType<typeof setInterval> | null = null
+    let disposed = false
+    const probeHealth = async (): Promise<boolean> => {
+      if (disposed || get().connectionState === 'connected') return true
+      try {
+        const healthResp = await getIpcClient().proxyRequest('GET', '/health')
+        if (!disposed && healthResp && healthResp.status === 200) {
+          set({ connectionState: 'connected', reconnectAttempt: 0 })
+          return true
+        }
+      } catch {
+        // Sidecar henüz ayağa kalkmadıysa kısa süre sessizce tekrar dene
       }
-    } catch {
-      // Sidecar henüz hazır değilse ColdStartSplash veya SSE köprüsü durumu güncelleyecektir
+      return false
+    }
+    if (!(await probeHealth()) && !disposed) {
+      let tries = 0
+      healthTimer = setInterval(() => {
+        tries += 1
+        void probeHealth().then((ok) => {
+          if ((ok || tries >= 20) && healthTimer) { clearInterval(healthTimer); healthTimer = null }
+        })
+      }, 500)
     }
 
     return () => {
+      disposed = true
+      if (healthTimer) clearInterval(healthTimer)
       unlistenEvent()
       unlistenConnection()
     }

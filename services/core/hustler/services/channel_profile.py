@@ -8,7 +8,12 @@ from typing import Optional
 import structlog
 
 from services.core.hustler.infrastructure.llm_port import LLMPort
-from services.core.hustler.services.preset_copy import scene_subtitle, scene_visual, select_hook, style_mood
+from services.core.hustler.services.channel_nle_presets import (
+    PRESET_CATALOG as PRESET_CATALOG,
+    PresetMeta as PresetMeta,
+    _generate_preset_slots as _generate_preset_slots,
+    build_channel_nle_presets as build_channel_nle_presets,
+)
 from services.core.hustler.storage.channels import Channel
 
 logger = structlog.get_logger()
@@ -32,6 +37,7 @@ class ChannelProfile:
     avg_short_duration_sec: Optional[float]
     confidence: float
     source: str
+    default_style_dna: Optional[dict[str, object]] = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -44,6 +50,10 @@ class ChannelProfile:
         niche_keywords: list[str] = [str(k) for k in raw_kws] if isinstance(raw_kws, list) else []
         raw_dur = data.get("avg_short_duration_sec")
         dur_val: Optional[float] = float(str(raw_dur)) if raw_dur is not None else None
+        raw_dna = data.get("default_style_dna")
+        style_dna: Optional[dict[str, object]] = (
+            {str(k): v for k, v in raw_dna.items()} if isinstance(raw_dna, dict) else None
+        )
         return cls(
             niche_label=str(data.get("niche_label") or "Genel İçerik"),
             niche_keywords=niche_keywords,
@@ -55,6 +65,7 @@ class ChannelProfile:
             avg_short_duration_sec=dur_val,
             confidence=float(str(data.get("confidence", 0.5))),
             source=str(data.get("source") or "description"),
+            default_style_dna=style_dna,
         )
 
 
@@ -411,237 +422,3 @@ async def build_channel_profile(
     tokens = _tokenize_text(f"{channel.name} {channel.description} {' '.join(top_titles)}")
     return _build_deterministic_profile(channel, tokens, top_titles, avg_dur, has_live)
 
-
-@dataclass(frozen=True)
-class PresetMeta:
-    preset_id: str
-    title: str
-    base_duration: float
-    fit_tags: tuple[str, ...]
-    desc_template: str
-    reason_template: str
-
-
-PRESET_CATALOG: tuple[PresetMeta, ...] = (
-    PresetMeta(
-        preset_id="preset_hormozi_shock",
-        title="Hormozi Hızlı Bilgi",
-        base_duration=15.0,
-        fit_tags=("hız", "motivasyon", "veri", "eğitim"),
-        desc_template="Yüksek tempolu, bold altyazılı, doğrudan bilgi aktaran mikro şablon.",
-        reason_template="Kanalınızın tempolu {niche} ve bilgi yoğunluğu odağıyla tam örtüşür.",
-    ),
-    PresetMeta(
-        preset_id="preset_dark_documentary",
-        title="Karanlık Belgesel & İnceleme",
-        base_duration=45.0,
-        fit_tags=("gizem", "tarih", "psikoloji", "suç", "bilim", "anlatı"),
-        desc_template="Ağır tempolu, gizemli ve atmosferik sinematik anlatım şablonu.",
-        reason_template="Kanalınızın {niche} ve {style} derinliğini sinematik gizemle aktarmak için idealdir.",
-    ),
-    PresetMeta(
-        preset_id="preset_tech_breakdown",
-        title="Teknik & Sistem Analizi",
-        base_duration=40.0,
-        fit_tags=("teknoloji", "eğitim", "veri", "bilim"),
-        desc_template="Adım adım mekanizma çözümlemesi ve infografik odaklı anlatım.",
-        reason_template="Kanalınızın {niche} verilerini ve analitik mekanizmalarını somutlaştırır.",
-    ),
-    PresetMeta(
-        preset_id="preset_split_comparison",
-        title="Bölünmüş Ekran Zıtlık / Kıyas",
-        base_duration=25.0,
-        fit_tags=("kıyaslama", "finans", "teknoloji", "sağlık", "spor"),
-        desc_template="Eski yöntem ile yeni yöntem veya iki zıt gerçekliği yan yana kıyaslayan format.",
-        reason_template="Kanalınızın {niche} konularındaki zıtlık ve tercihlerini net karşılaştırır.",
-    ),
-    PresetMeta(
-        preset_id="preset_quiz_challenge",
-        title="İnteraktif Soru / Test / Meydan Okuma",
-        base_duration=30.0,
-        fit_tags=("eğitim", "genel kültür", "eğlence"),
-        desc_template="İzleyiciyi ekrana kilitleyen soru, sayaç ve ters köşe cevap formatı.",
-        reason_template="Kanalınızın genel kültür ve soru-cevap etkileşimini yükseltir.",
-    ),
-    PresetMeta(
-        preset_id="preset_story_loop",
-        title="Döngüsel Hikaye & Ters Köşe",
-        base_duration=35.0,
-        fit_tags=("anlatı", "gizem", "psikoloji", "hikaye", "yaşam"),
-        desc_template="Son karesi ilk saniyesine kusursuz bağlanan, tekrar izletme odaklı kurgu.",
-        reason_template="Kanalınızın {niche} hikayelerini döngüsel merak duygusuyla tekrar izletir.",
-    ),
-)
-
-
-def _category_preset_bias(preset_id: str, label_lower: str) -> int:
-    if "psikoloji" in label_lower or "gizem" in label_lower or "suç" in label_lower:
-        if preset_id in ("preset_dark_documentary", "preset_story_loop"):
-            return 35
-        if preset_id in ("preset_tech_breakdown", "preset_quiz_challenge"):
-            return -30
-    elif "finans" in label_lower or "yatırım" in label_lower or "ekonomi" in label_lower:
-        if preset_id in ("preset_split_comparison", "preset_tech_breakdown", "preset_hormozi_shock"):
-            return 35
-        if preset_id in ("preset_dark_documentary", "preset_quiz_challenge"):
-            return -25
-    elif "teknoloji" in label_lower or "bilim" in label_lower or "ai" in label_lower:
-        if preset_id in ("preset_tech_breakdown", "preset_hormozi_shock"):
-            return 35
-        if preset_id in ("preset_quiz_challenge", "preset_dark_documentary"):
-            return -15
-    return 0
-
-
-def _compute_preset_fit(preset: PresetMeta, profile: ChannelProfile) -> int:
-    score = 30
-    profile_tags = set(profile.niche_keywords)
-    if "/" in profile.content_style:
-        profile_tags.update(profile.content_style.split("/"))
-    else:
-        profile_tags.add(profile.content_style)
-
-    overlap = len(set(preset.fit_tags).intersection(profile_tags))
-    score += overlap * 20
-    score += _category_preset_bias(preset.preset_id, profile.niche_label.lower())
-    return max(10, min(99, score))
-
-
-_PRESET_SUBTITLE_STYLE: dict[str, str] = {
-    "preset_hormozi_shock": "hormozi_yellow_caps",
-    "preset_dark_documentary": "cinematic_minimal",
-    "preset_split_comparison": "bold_contrast",
-    "preset_quiz_challenge": "karaoke_highlight",
-    "preset_tech_breakdown": "clean_modern",
-    "preset_story_loop": "story_narrative",
-}
-
-_PRESET_CATEGORY: dict[str, str] = {
-    "preset_hormozi_shock": "Hızlı Bilgi",
-    "preset_dark_documentary": "Belgesel",
-    "preset_split_comparison": "Kıyaslama",
-    "preset_quiz_challenge": "İnteraktif",
-    "preset_tech_breakdown": "Veri & Analiz",
-    "preset_story_loop": "Hikaye & Döngü",
-}
-
-_PRESET_TRANSITIONS: dict[str, list[str]] = {
-    "preset_hormozi_shock": ["cut", "cut", "cut"],
-    "preset_dark_documentary": ["crossfade", "fade_black", "crossfade", "fade_black", "crossfade", "fade_black"],
-    "preset_split_comparison": ["whip_left", "whip_right", "whip_left", "whip_right"],
-    "preset_quiz_challenge": ["pop", "pop", "pop", "pop", "pop"],
-    "preset_tech_breakdown": ["slide_up", "slide_up", "slide_up", "slide_up", "slide_up", "slide_up"],
-    "preset_story_loop": ["loop_seam", "loop_seam", "loop_seam", "loop_seam", "loop_seam"],
-}
-
-_PRESET_MOTIONS: dict[str, list[str]] = {
-    "preset_hormozi_shock": ["zoom_in", "zoom_in", "zoom_in"],
-    "preset_dark_documentary": ["push_in", "pull_out", "slow_zoom", "push_in", "pull_out", "slow_zoom"],
-    "preset_split_comparison": ["slide_left", "slide_right", "slide_left", "slide_right"],
-    "preset_quiz_challenge": ["pulse", "pulse", "pulse", "pulse", "pulse"],
-    "preset_tech_breakdown": ["hud_scan", "hud_glow", "hud_scan", "hud_glow", "hud_scan", "hud_glow"],
-    "preset_story_loop": ["parallax", "parallax", "parallax", "parallax", "parallax"],
-}
-
-_PRESET_ROLES: dict[str, tuple[str, ...]] = {
-    "preset_hormozi_shock": ("Kanca", "Gelişme #1", "Sonuç & CTA"),
-    "preset_dark_documentary": ("Açılış", "Gelişme #1", "Gelişme #2", "Gelişme #3", "Gelişme #4", "Sonuç & CTA"),
-    "preset_split_comparison": ("Kanca", "Zıtlık A", "Zıtlık B", "Sonuç & CTA"),
-    "preset_quiz_challenge": ("Geri Sayım", "Soru #1", "Soru #2", "Soru #3", "Cevap & CTA"),
-    "preset_tech_breakdown": ("Kanca", "Veri Noktası #1", "Veri Noktası #2", "Veri Noktası #3", "Veri Noktası #4", "Sonuç & CTA"),
-    "preset_story_loop": ("Kanca", "Gelişme #1", "Gelişme #2", "Gelişme #3", "Loop Dikişi & CTA"),
-}
-
-
-def _scene_duration(duration: float, idx: int, count: int) -> tuple[float, float]:
-    step = round(duration / count, 1)
-    start_t = round(idx * step, 1)
-    end_t = round(duration if idx == count - 1 else (idx + 1) * step, 1)
-    return start_t, end_t
-
-
-def _generate_preset_slots(
-    preset_id: str,
-    duration: float,
-    profile: ChannelProfile,
-) -> list[dict[str, object]]:
-    roles = _PRESET_ROLES[preset_id]
-    count = len(roles)
-    transitions = _PRESET_TRANSITIONS[preset_id]
-    motions = _PRESET_MOTIONS[preset_id]
-    niche = profile.niche_label
-    keyword = profile.niche_keywords[0] if profile.niche_keywords else niche
-    title_ref = profile.top_titles[0] if profile.top_titles else keyword
-    hook = select_hook(niche, preset_id)
-    mood = style_mood(profile.content_style)
-    slots: list[dict[str, object]] = []
-
-    for i, role in enumerate(roles):
-        start_t, end_t = _scene_duration(duration, i, count)
-        seg_dur = round(end_t - start_t, 1)
-        if preset_id == "preset_split_comparison" and role in ("Zıtlık A", "Zıtlık B"):
-            layout = "split_vertical"
-        elif role in ("Geri Sayım", "Soru #1", "Soru #2", "Soru #3"):
-            layout = "center_overlay"
-        else:
-            layout = "fullscreen"
-        camera, intent = scene_visual(role)
-
-        slots.append({
-            "slot_id": f"slot_{i + 1}",
-            "label": f"#{i + 1} {role}",
-            "media_type": "video" if i % 2 == 0 else "image",
-            "media_path": "",
-            "start_sec": start_t,
-            "end_sec": end_t,
-            "layout": layout,
-            "transition": transitions[i] if i < len(transitions) else "cut",
-            "motionEffect": motions[i] if i < len(motions) else "zoom_in",
-            "keepTemplateAudio": True,
-            "fitMode": "cover",
-            "subtitle": scene_subtitle(role, hook, keyword, title_ref),
-            "directive": (
-                f"{role} kadrajı | {niche} ({profile.content_style}) | "
-                f"Ton: {profile.tone} | Kitle: {profile.audience} | Süre: {seg_dur}s"
-            ),
-            "prompt": (
-                f"{camera}, {intent}, {profile.visual_subject_en}, {mood}, "
-                f"hyperdetailed 8k photography, photorealistic "
-                f"--ar 9:16 --style raw --v 6.0 --c 5 --no text, watermark, letters, blurry"
-            ),
-        })
-    return slots
-
-
-def build_channel_nle_presets(profile: ChannelProfile) -> list[dict[str, object]]:
-    """Profil uyum skoruna göre elenmiş ve sıralanmış NLE kalıplarını döndürür."""
-    scored: list[tuple[int, PresetMeta]] = []
-    for meta in PRESET_CATALOG:
-        fit = _compute_preset_fit(meta, profile)
-        scored.append((fit, meta))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    threshold = 45
-    filtered = [item for item in scored if item[0] >= threshold]
-    if len(filtered) < 3:
-        filtered = scored[:3]
-    selected = filtered[:6]
-
-    res: list[dict[str, object]] = []
-
-    for fit_score, meta in selected:
-        dur_target = meta.base_duration
-        reason = meta.reason_template.format(niche=profile.niche_label, style=profile.content_style)
-        slots = _generate_preset_slots(meta.preset_id, dur_target, profile)
-        res.append({
-            "id": meta.preset_id,
-            "title": meta.title,
-            "description": meta.desc_template,
-            "category": _PRESET_CATEGORY[meta.preset_id],
-            "duration_sec": float(dur_target),
-            "subtitle_style": _PRESET_SUBTITLE_STYLE[meta.preset_id],
-            "fit_score": fit_score,
-            "slots": slots,
-            "fit_reason": reason,
-        })
-    return res

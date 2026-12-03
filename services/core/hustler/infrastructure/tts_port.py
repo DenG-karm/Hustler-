@@ -2,6 +2,7 @@ import abc
 import base64
 import binascii
 import json
+from typing import Optional
 import httpx
 import structlog
 import aiofiles
@@ -54,7 +55,14 @@ class ElevenLabsAdapter(TTSPort):
         retry=retry_if_exception_type((httpx.HTTPStatusError, httpx.RequestError)),
         reraise=True
     )
-    async def generate_audio_stream(self, text: str, output_path: str, voice_id: str) -> None:
+    async def generate_audio_stream(
+        self,
+        text: str,
+        output_path: str,
+        voice_id: str,
+        model_id: str = "eleven_multilingual_v2",
+        voice_settings: Optional[dict[str, float | bool]] = None,
+    ) -> None:
         url = f"{self.base_url}/{voice_id}"
         headers = {
             "Accept": "audio/mpeg",
@@ -63,8 +71,8 @@ class ElevenLabsAdapter(TTSPort):
         }
         payload = {
             "text": text,
-            "model_id": "eleven_multilingual_v2",
-            "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}
+            "model_id": model_id or "eleven_multilingual_v2",
+            "voice_settings": voice_settings or {"stability": 0.38, "similarity_boost": 0.80, "style": 0.45, "speed": 1.05, "use_speaker_boost": True},
         }
         
         logger.info("TTS İsteği Başlıyor", karakter_sayisi=len(text), hedef_dosya=output_path)
@@ -101,7 +109,12 @@ class ElevenLabsAdapter(TTSPort):
         reraise=True
     )
     async def generate_audio_with_timing(
-        self, text: str, output_path: str, voice_id: str
+        self,
+        text: str,
+        output_path: str,
+        voice_id: str,
+        model_id: str = "eleven_multilingual_v2",
+        voice_settings: Optional[dict[str, float | bool]] = None,
     ) -> list[WordTiming]:
         url = f"{self.base_url}/{voice_id}/with-timestamps"
         headers = {
@@ -111,8 +124,8 @@ class ElevenLabsAdapter(TTSPort):
         }
         payload = {
             "text": text,
-            "model_id": "eleven_multilingual_v2",
-            "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}
+            "model_id": model_id or "eleven_multilingual_v2",
+            "voice_settings": voice_settings or {"stability": 0.38, "similarity_boost": 0.80, "style": 0.45, "speed": 1.05, "use_speaker_boost": True},
         }
 
         logger.info("TTS (zamanlamalı) isteği başlıyor", karakter_sayisi=len(text), hedef_dosya=output_path)

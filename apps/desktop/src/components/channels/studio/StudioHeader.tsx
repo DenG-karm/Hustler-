@@ -1,91 +1,96 @@
-import type { FC } from 'react'
+import { memo, type FC } from 'react'
 import { AppIcon } from '../../ui/AppIcon'
-import { ACT, BORDER, BTN_PRI, BTN_SEC } from './studioShared'
+import type { ChannelShortsTemplate } from '../ChannelsScreen'
+import { ACT, BTN_SEC, INP } from './studioShared'
 
 interface StudioHeaderProps {
-  channelName?: string
   title: string
+  templateId?: string
+  availableTemplates?: ChannelShortsTemplate[]
   duration?: number
   renderedOutputPath?: string
-  filledSlotsCount: number
-  slotsLength: number
-  isLeftPanelOpen: boolean
   isRendering: boolean
+  canUndo?: boolean
+  canRedo?: boolean
   renderProfile: 'DRAFT' | 'FINAL'
   renderProgress?: number | null
   renderStep?: string
   onBack: () => void
-  onOpenLeftPanel: () => void
+  onBindTemplate?: (tplId: string) => void
   onOpenResult: () => void
+  onUndo?: () => void
+  onRedo?: () => void
   onRenderProfileChange?: (profile: 'DRAFT' | 'FINAL') => void
   onCancelRender?: () => void
   onRender: () => void
 }
 
-export const StudioHeader: FC<StudioHeaderProps> = ({
-  channelName,
+export const StudioHeader: FC<StudioHeaderProps> = memo(({
   title,
+  templateId,
+  availableTemplates,
   duration = 15,
   renderedOutputPath,
-  filledSlotsCount,
-  slotsLength,
-  isLeftPanelOpen,
   isRendering,
+  canUndo = false,
+  canRedo = false,
   renderProfile,
   renderProgress,
   renderStep,
   onBack,
-  onOpenLeftPanel,
+  onBindTemplate,
   onOpenResult,
+  onUndo,
+  onRedo,
   onRenderProfileChange,
   onCancelRender,
   onRender,
 }) => {
-  const allReady = slotsLength > 0 && filledSlotsCount === slotsLength
-  const statusTone = renderedOutputPath || allReady
-    ? 'bg-emerald-500/10 text-emerald-700 border border-emerald-500/20'
-    : 'bg-[#EEF2F6] text-[#334155] border border-[#CBD5E1]'
-  const statusText = renderedOutputPath
-    ? 'Render Hazır'
-    : isRendering
-      ? 'Render Ediliyor'
-      : allReady
-        ? `${filledSlotsCount}/${slotsLength} Sahne • Hazır`
-        : `${filledSlotsCount}/${slotsLength} Sahne`
+  const isFree = !templateId || templateId.startsWith('free_')
+  const tplList = availableTemplates || []
+  const hasCurrent = Boolean(templateId && tplList.some((t) => t.id === templateId))
 
   return (
-    <header className="h-12 shrink-0 flex items-center justify-between gap-4 px-4 border-b border-[#E2E8F0] bg-white">
-      <div className="flex items-center gap-2.5 min-w-0">
-        <button type="button" onClick={onBack} className={`${BTN_SEC} shrink-0`}>
+    <header className="st-hdr">
+      <div className="flex items-center gap-2 min-w-0">
+        <button type="button" onClick={onBack} title="Kanallara Dön" className={`${BTN_SEC} shrink-0`}>
           <AppIcon name="left" className="w-3 h-3" />
-          <span>Kanallara Dön</span>
+          <span>Geri</span>
         </button>
-        {!isLeftPanelOpen && (
-          <button
-            type="button"
-            onClick={onOpenLeftPanel}
-            className={`p-1.5 rounded-xl ${BORDER} bg-white text-slate-500 hover:text-[#0A192F] cursor-pointer shrink-0`}
-            title="Aç"
-            aria-label="Aç"
+        {onBindTemplate ? (
+          <select
+            aria-label="Aktif Şablon"
+            value={isFree ? '' : templateId}
+            onChange={(e) => onBindTemplate(e.target.value)}
+            className={`${INP} !w-auto max-w-[220px] !py-1 !px-2 text-[11px] font-medium truncate cursor-pointer`}
           >
-            <AppIcon name="right" className="w-3 h-3" />
-          </button>
+            <option value="">Serbest Kurgu (Şablonsuz)</option>
+            {!isFree && !hasCurrent && (
+              <option value={templateId}>{title} ({duration}s)</option>
+            )}
+            {tplList.map((t) => (
+              <option key={t.id} value={t.id}>{t.title} ({t.durationSec || 15}s)</option>
+            ))}
+          </select>
+        ) : (
+          <span className="text-xs font-semibold text-[#07090E] truncate max-w-[220px]">
+            {title} ({duration}s)
+          </span>
         )}
-        <h1 className="text-xs font-semibold tracking-tight truncate max-w-sm">
-          {channelName ? `${channelName} / ${title}` : title}{' '}
-          <span className="font-mono text-slate-500">({duration}s)</span>
-        </h1>
-        <span className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold shrink-0 ${statusTone}`}>
-          {statusText}
-        </span>
       </div>
       <div className="flex items-center gap-1.5 shrink-0">
+        {onUndo && (
+          <button type="button" disabled={!canUndo} onClick={onUndo} title="Geri Al (Ctrl+Z)" aria-label="Geri Al" className={`${BTN_SEC} px-2 py-1 text-xs disabled:opacity-45`}>↶</button>
+        )}
+        {onRedo && (
+          <button type="button" disabled={!canRedo} onClick={onRedo} title="Yinele (Ctrl+Shift+Z)" aria-label="Yinele" className={`${BTN_SEC} px-2 py-1 text-xs disabled:opacity-45`}>↷</button>
+        )}
         <button type="button" onClick={() => window.dispatchEvent(new CustomEvent('hustler:toggle-ai'))} className={BTN_SEC} title="AI Asistan">
-          <span className="w-1.5 h-1.5 rounded-full bg-[#0A192F] animate-pulse" />
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
           <span>AI Asistan</span>
         </button>
         {onRenderProfileChange && (
-          <div data-testid="studio-render-profile" className={`inline-flex rounded-lg p-0.5 bg-[#F7F9FC] ${BORDER}`}>
+          <div data-testid="studio-render-profile" className="st-prof">
             {([
               ['DRAFT', '540p Taslak'],
               ['FINAL', '1080p HD'],
@@ -96,7 +101,7 @@ export const StudioHeader: FC<StudioHeaderProps> = ({
                 disabled={isRendering}
                 onClick={() => onRenderProfileChange(prof)}
                 className={`px-2 py-0.5 rounded-md text-[10px] font-semibold cursor-pointer disabled:opacity-50 ${
-                  renderProfile === prof ? `${ACT} shadow-2xs` : 'text-slate-500 hover:text-[#07090E]'
+                  renderProfile === prof ? ACT : 'text-[#64748B] hover:text-[#0A192F]'
                 }`}
               >
                 {label}
@@ -108,7 +113,7 @@ export const StudioHeader: FC<StudioHeaderProps> = ({
           <div
             data-testid="studio-render-progress"
             title={renderStep || 'Render ediliyor'}
-            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#F7F9FC] ${BORDER}`}
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#F7F9FC] border border-[#E2E8F0]"
           >
             <span className="text-[10px] font-mono font-semibold text-[#0A192F]">%{Math.round(renderProgress ?? 0)}</span>
             <span className="w-12 h-1.5 rounded-full bg-[#E2E8F0] overflow-hidden">
@@ -121,7 +126,7 @@ export const StudioHeader: FC<StudioHeaderProps> = ({
             İptal
           </button>
         )}
-        <button type="button" disabled={isRendering} onClick={onRender} className={`${BTN_PRI} px-3`}>
+        <button type="button" disabled={isRendering} onClick={onRender} className="st-cta">
           {isRendering ? '...' : 'Dışa Aktar'}
         </button>
         {renderedOutputPath && (
@@ -129,7 +134,7 @@ export const StudioHeader: FC<StudioHeaderProps> = ({
             type="button"
             onClick={onOpenResult}
             title="Son render sonucunu oynat"
-            className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs cursor-pointer inline-flex items-center gap-1 shrink-0"
+            className="st-cta-ok"
           >
             <AppIcon name="play" className="w-3 h-3" />
             <span>Sonucu Oynat</span>
@@ -138,4 +143,4 @@ export const StudioHeader: FC<StudioHeaderProps> = ({
       </div>
     </header>
   )
-}
+})

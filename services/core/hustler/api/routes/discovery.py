@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from typing import Optional
+import asyncio
 import os
 from fastapi import APIRouter, Depends, Request, HTTPException
 import structlog
@@ -7,6 +8,10 @@ from services.core.hustler.adapters.youtube import YouTubeClient
 from services.core.hustler.api.auth import verify_token
 from services.core.hustler.db import Database
 from services.core.hustler.discovery.canary import CanaryStatus, run_ytdlp_canary_async
+from services.core.hustler.discovery.external_prototypes import (
+    enrich_and_filter_external_prototypes,
+    extract_handle_slug,
+)
 from services.core.hustler.discovery.service import fallback_discovery, run_ytdlp_topic_discovery
 from services.core.hustler.services.discovery import DiscoveryOrchestrator
 from services.core.hustler.storage.cache import YouTubeCache
@@ -24,6 +29,9 @@ class DiscoveryRunRequest:
     score_threshold: float = 30.0
     # Kanal-Merkezli Mimari (Faz 2/2): araştırma sonuçlarını kanala bağlar
     channel_id: Optional[str] = None
+    min_views: int = 10000
+    min_likes: int = 250
+    shorts_only: bool = False
 
 
 async def _enrich_with_db_results(
@@ -56,7 +64,7 @@ async def _enrich_with_db_results(
 async def _canary_requires_fallback() -> bool:
     """Asenkron yt-dlp kanaryası bozuk çıkarıcı tespit ederse True döner."""
     try:
-        canary_rep = await run_ytdlp_canary_async(timeout_sec=2.0)
+        canary_rep = await run_ytdlp_canary_async(timeout_sec=5.0)
         if canary_rep.status in (
             CanaryStatus.DEGRADED_EXTRACTOR_BROKEN,
             CanaryStatus.SCHEMA_MISMATCH,
@@ -102,6 +110,35 @@ async def _run_discovery_core(
         return await fallback_discovery(db=db, topic=payload.topic)
 
 
+async def _filter_channel_discovery(
+    db: Database, payload: DiscoveryRunRequest, response: object
+) -> object:
+    if not isinstance(response, dict) or not payload.channel_id or response.get("degraded"):
+        return response
+    raw_items = response.get("results")
+    items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
+    if not items:
+        return response
+    channel = await ChannelRepository(db).get_by_id(payload.channel_id)
+    if channel is None:
+        return response
+    filtered = await asyncio.to_thread(
+        enrich_and_filter_external_prototypes,
+        items,
+        target_channel_name=channel.name,
+        target_handle=extract_handle_slug(channel.channel_url),
+        min_views=max(0, payload.min_views),
+        min_likes=max(0, payload.min_likes),
+        shorts_only=payload.shorts_only or ("#shorts" in payload.topic.lower()),
+        limit=min(24, max(6, payload.max_results)),
+    )
+    out = dict(response)
+    out["results"] = filtered
+    out["fetched"] = len(filtered)
+    out["inserted"] = len(filtered)
+    return out
+
+
 async def _link_results_to_channel(db: Database, channel_id: str, topic: str, response: object) -> object:
     """Keşif sonuçlarını channel_id ile discovery_videos tablosuna bağlar ve yanıta ekler."""
     if not isinstance(response, dict):
@@ -140,10 +177,11 @@ async def run_discovery(payload: DiscoveryRunRequest, request: Request) -> objec
     if api_key:
         response = await _run_discovery_core(payload, db, cache, api_key)
     else:
-        # YOUTUBE_API_KEY olmadığında yt-dlp üzerinden gerçek YouTube araması yapar;
-        # çıkarıcı/ağ başarısız olursa kırılmaz kurtarma hattına (fallback_discovery) düşer.
-        response = await run_ytdlp_topic_discovery(db=db, topic=payload.topic, max_results=payload.max_results)
+        response = await run_ytdlp_topic_discovery(
+            db=db, topic=payload.topic, max_results=payload.max_results, shorts_only=payload.shorts_only
+        )
 
     if payload.channel_id:
+        response = await _filter_channel_discovery(db, payload, response)
         return await _link_results_to_channel(db, payload.channel_id, payload.topic, response)
     return response

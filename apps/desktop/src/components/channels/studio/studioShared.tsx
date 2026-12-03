@@ -1,16 +1,30 @@
-import type { FC } from 'react'
+import { useEffect, useRef, useState, type FC } from 'react'
+import { getIpcClient } from '../../../lib/ipc'
 import { toSafeAssetUrl } from '../../../lib/securityGuard'
 import { AppIcon } from '../../ui/AppIcon'
 import type {
-  ChannelShortsTemplate,
-  MediaZone,
-  SfxPackItem,
-  SlotLayout,
-  SlotSfx,
-  SubtitleStyleConfig,
-  TemplateMode,
-  TemplateSlotItem,
+  ChannelMediaAsset, ChannelShortsTemplate, ElevenLabsVoiceSettings, MediaZone, SlotLayout,
+  StudioCueWord, SubtitleStyleConfig, TemplateMode, TemplateSlotItem, TtsMode,
 } from '../channelTypes'
+import type { ProduceJobState } from './useProduceJob'
+import type { ChatEditResult, InitialChatPrompt, StudioChatResult } from './useStudioActions'
+export {
+  addSlotAfter,
+  alignCuesToSlots,
+  alignSlotsToDuration,
+  cleanSlotBadge,
+  deleteSlotAt,
+  distributeScriptToSlots,
+  duplicateSlotAfter,
+  insertBlankSlotAfter,
+  insertMediaSlotAt,
+  moveSlot,
+  reorderSlot,
+  resizeSlotDuration,
+  retimeSlotsSequential,
+  splitSlotAtMidpoint,
+  trimSlotLeft,
+} from './studioSceneHelpers'
 
 export type AudioMix = NonNullable<ChannelShortsTemplate['audioMix']>
 
@@ -27,12 +41,13 @@ export interface StudioSharedCue {
   start_sec: number
   end_sec: number
   text: string
+  words?: StudioCueWord[]
 }
 
 export interface ShortsProductionStudioProps {
   template: ChannelShortsTemplate
   channelName?: string
-  channelDescription?: string
+  channelDescription?: string; channelNiche?: string; initialViewMode?: 'stitch' | 'nle'
   voices: { voice_id: string; name: string }[]
   topic: string
   compatibleIdeas?: CompatibleViralIdea[]
@@ -51,17 +66,28 @@ export interface ShortsProductionStudioProps {
   onAnalyze: (slotCount?: number) => void
   onRegenerateSlot?: (slotIdx: number, instruction?: string) => Promise<void>
   isRegeneratingSlot?: boolean
+  onGenerateSlotImage?: (slotIdx: number, prompt?: string, zone?: MediaZone) => Promise<void>
+  isGeneratingSlotImage?: boolean
   aiMode?: 'llm' | 'fallback' | 'llm_failed'
   aiNotice?: string
   onSynthesizeVoice?: () => void
+  onRefreshElevenLabsVoices?: () => Promise<void>
   onPickBgm?: () => void
-  sfxPack?: SfxPackItem[]
   onRender: () => void
   renderProfile?: 'DRAFT' | 'FINAL'
   onRenderProfileChange?: (profile: 'DRAFT' | 'FINAL') => void
   renderProgress?: number | null
   renderStep?: string
   onCancelRender?: () => void
+  channelAssets?: ChannelMediaAsset[]
+  onAddPoolAsset?: (kind: 'broll_video' | 'broll_image' | 'bgm') => void
+  ttsMode?: TtsMode
+  ttsNotice?: string
+  produceJob?: ProduceJobState; onAutoFillMedia?: () => void; isAutoFillingMedia?: boolean
+  onChatEdit?: (instruction: string, mode: 'balanced' | 'fast' | 'deep') => Promise<ChatEditResult | null>; isChatEditing?: boolean
+  onStudioChat?: (message: string, history: { role: 'user' | 'director'; text: string }[], mode: 'balanced' | 'fast' | 'deep') => Promise<StudioChatResult | null>
+  onProduceFromChat?: (prompt: string, mode: 'balanced' | 'fast' | 'deep', opts?: { durationSec?: number; templateId?: string }) => void; onCloneReferenceUrl?: (url: string) => void; initialChatPrompt?: InitialChatPrompt | null
+  onUploadChannelMedia?: (filePath: string) => Promise<{ storedPath: string; durationSec?: number; hasOriginalAudio?: boolean } | null>
 }
 
 export const DEFAULT_SUB_STYLE: SubtitleStyleConfig = {
@@ -76,16 +102,10 @@ export const DEFAULT_SUB_STYLE: SubtitleStyleConfig = {
   outlinePx: 6,
   bgAlpha: 80,
   maskSourceCaption: false,
+  maskMode: 'delogo',
+  maskXPct: 10,
+  maskWPct: 80,
 }
-
-export const SFX_OPTIONS: readonly [SlotSfx, string][] = [
-  ['none', 'Yok (Sessiz)'],
-  ['whoosh', 'Whoosh (Geçiş)'],
-  ['pop', 'Pop (Vurgu)'],
-  ['impact', 'Impact (Bas)'],
-  ['glitch', 'Glitch (Dijital)'],
-  ['riser', 'Riser (Gerilim)'],
-]
 
 export const WORD_CUE_MODES: readonly [0 | 1 | 2, string][] = [
   [1, '1 Kelime'],
@@ -93,69 +113,29 @@ export const WORD_CUE_MODES: readonly [0 | 1 | 2, string][] = [
   [0, 'Tam Cümle'],
 ]
 
-export function splitSlotAtMidpoint(slots: TemplateSlotItem[], idx: number): TemplateSlotItem[] {
-  const cur = slots[idx]
-  if (!cur) return slots
-  const seg = Number((cur.end_sec - cur.start_sec).toFixed(1))
-  if (seg < 1.2) return slots
-  const mid = Number(((cur.start_sec + cur.end_sec) / 2).toFixed(1))
-  const left: TemplateSlotItem = { ...cur, end_sec: mid }
-  const right: TemplateSlotItem = {
-    ...cur,
-    slot_id: `${cur.slot_id}_b_${slots.length + 1}`,
-    label: `${cur.label} B`,
-    start_sec: mid,
-    media_path: '',
-    media_path_b: '',
-    sfx: cur.sfx && cur.sfx !== 'none' ? cur.sfx : 'pop',
-  }
-  return [...slots.slice(0, idx), left, right, ...slots.slice(idx + 1)]
-}
-
-export function resizeSlotDuration(
-  slots: TemplateSlotItem[],
-  idx: number,
-  deltaSec: number
-): { slots: TemplateSlotItem[]; totalDuration: number } {
-  if (!slots[idx]) return { slots, totalDuration: slots.reduce((m, s) => Math.max(m, s.end_sec), 15) }
-  const next = slots.map((s) => ({ ...s }))
-  const cur = next[idx]
-  const curDur = Math.max(0.5, Number((cur.end_sec - cur.start_sec + deltaSec).toFixed(1)))
-  const actualDelta = Number((cur.start_sec + curDur - cur.end_sec).toFixed(1))
-  cur.end_sec = Number((cur.start_sec + curDur).toFixed(1))
-  for (let i = idx + 1; i < next.length; i++) {
-    next[i].start_sec = Number((next[i].start_sec + actualDelta).toFixed(1))
-    next[i].end_sec = Number((next[i].end_sec + actualDelta).toFixed(1))
-  }
-  return { slots: next, totalDuration: next[next.length - 1]?.end_sec ?? 15 }
-}
-
-export function alignSlotsToDuration(slots: TemplateSlotItem[], targetDuration: number): TemplateSlotItem[] {
-  if (!slots.length || targetDuration <= 0) return slots
-  const oldTotal = slots[slots.length - 1].end_sec || 1
-  const ratio = targetDuration / Math.max(1, oldTotal)
-  let cursor = 0
-  return slots.map((s, idx) => {
-    const seg = Math.max(0.5, (s.end_sec - s.start_sec) * ratio)
-    const start_sec = Number(cursor.toFixed(1))
-    const end_sec = idx === slots.length - 1 ? Number(targetDuration.toFixed(1)) : Number((cursor + seg).toFixed(1))
-    cursor = end_sec
-    return { ...s, start_sec, end_sec: Math.max(start_sec + 0.5, end_sec) }
-  })
-}
-
 export function groupCueWordsForPreview(
   text: string,
   time: number,
   cue: StudioSharedCue | undefined,
   wordsPerCue: number
 ): { words: string[]; activeWordIdx: number } {
-  const all = text.trim().split(/\s+/).filter(Boolean)
+  const wList = cue?.words?.length ? cue.words : undefined
+  const all = wList ? wList.map((x) => x.w) : text.trim().split(/\s+/).filter(Boolean)
   if (!all.length) return { words: [], activeWordIdx: 0 }
-  const s = cue?.start_sec ?? 0
-  const e = Math.max(s + 0.5, cue?.end_sec ?? s + 3)
-  const prog = Math.min(0.999, Math.max(0, (time - s) / (e - s)))
-  const globalIdx = Math.min(all.length - 1, Math.floor(prog * all.length))
+  let globalIdx = 0
+  if (wList) {
+    const exact = wList.findIndex((x) => time >= x.s && time < x.e)
+    if (exact >= 0) {
+      globalIdx = exact
+    } else if (time >= wList[0].s) {
+      for (let i = 0; i < wList.length; i++) if (time >= wList[i].s) globalIdx = i
+    }
+  } else {
+    const s = cue?.start_sec ?? 0
+    const e = Math.max(s + 0.5, cue?.end_sec ?? s + 3)
+    const prog = Math.min(0.999, Math.max(0, (time - s) / (e - s)))
+    globalIdx = Math.min(all.length - 1, Math.floor(prog * all.length))
+  }
   if (wordsPerCue === 1) return { words: [all[globalIdx]], activeWordIdx: 0 }
   if (wordsPerCue >= 2) {
     const grpIdx = Math.floor(globalIdx / wordsPerCue)
@@ -166,7 +146,7 @@ export function groupCueWordsForPreview(
 }
 
 export const SUB_FONT_CLS: Record<SubtitleStyleConfig['font'], string> = {
-  impact: 'font-black uppercase tracking-tight',
+  impact: 'font-black tracking-tight',
   sans: 'font-sans font-bold',
   serif: 'font-serif italic font-semibold',
   mono: 'font-mono font-bold tracking-wide',
@@ -234,8 +214,7 @@ export const LAYOUTS = [
 export const layoutOf = (s?: TemplateSlotItem): SlotLayout =>
   s?.layout === 'split_vertical' || s?.layout === 'center_overlay' ? s.layout : 'fullscreen'
 
-export const resolveTemplateMode = (t: Pick<ChannelShortsTemplate, 'mode' | 'filePath'>): TemplateMode =>
-  t.mode ?? (t.filePath ? 'blueprint' : 'broll')
+export const resolveTemplateMode = (_t?: Pick<ChannelShortsTemplate, 'mode' | 'filePath'>): TemplateMode => 'broll'
 
 export const isSlotFilled = (s: TemplateSlotItem): boolean =>
   Boolean(s.media_path) && (layoutOf(s) !== 'split_vertical' || Boolean(s.media_path_b))
@@ -243,30 +222,30 @@ export const isSlotFilled = (s: TemplateSlotItem): boolean =>
 export const TR_SHORT: Record<string, string> = Object.fromEntries(TRANSITIONS.map(([v, , short]) => [v, short]))
 
 export const MOT_CLS: Record<string, string> = {
-  zoom_in: 'scale-110 transition-transform duration-1000 ease-out',
-  zoom_out: 'scale-95 transition-transform duration-1000 ease-out',
-  pulse: 'scale-105 brightness-110 contrast-110 transition-all duration-700 ease-in-out',
-  push_in: 'scale-105 transition-transform duration-[2500ms] ease-out',
-  pull_out: 'scale-95 transition-transform duration-[2500ms] ease-out',
-  slow_zoom: 'scale-[1.08] transition-transform duration-[3500ms] ease-linear',
-  slide_left: '-translate-x-2 scale-105 transition-transform duration-1000 ease-out',
-  slide_right: 'translate-x-2 scale-105 transition-transform duration-1000 ease-out',
-  hud_scan: 'contrast-125 saturate-150 hue-rotate-15 transition-all duration-700',
-  hud_glow: 'brightness-125 saturate-125 transition-all duration-700',
-  parallax: 'scale-[1.04] -translate-y-1 transition-transform duration-[2000ms] ease-out',
+  zoom_in: 'st-mot-zoom-in',
+  zoom_out: 'st-mot-zoom-out',
+  pulse: 'st-mot-pulse',
+  push_in: 'st-mot-push-in',
+  pull_out: 'st-mot-pull-out',
+  slow_zoom: 'st-mot-slow-zoom',
+  slide_left: 'st-mot-slide-left',
+  slide_right: 'st-mot-slide-right',
+  hud_scan: 'st-mot-hud-scan',
+  hud_glow: 'st-mot-hud-glow',
+  parallax: 'st-mot-parallax',
 }
 
 export const TRANS_FX_CLS: Record<string, string> = {
-  whip: 'translate-x-3 blur-[1px] brightness-125 transition-all duration-200',
-  whip_left: '-translate-x-3 blur-[1px] brightness-125 transition-all duration-200',
-  whip_right: 'translate-x-3 blur-[1px] brightness-125 transition-all duration-200',
-  zoom: 'scale-125 brightness-110 transition-all duration-200',
-  pop: 'scale-110 brightness-125 transition-all duration-150',
-  slide_up: '-translate-y-3 transition-transform duration-200',
-  crossfade: 'opacity-70 transition-opacity duration-300',
-  fade_black: 'opacity-30 brightness-50 transition-all duration-300',
-  loop_seam: 'opacity-80 transition-opacity duration-300',
-  cut: 'scale-100',
+  whip: 'st-tr-whip',
+  whip_left: 'st-tr-whip-left',
+  whip_right: 'st-tr-whip-right',
+  zoom: 'st-tr-zoom',
+  pop: 'st-tr-pop',
+  slide_up: 'st-tr-slide-up',
+  crossfade: 'st-tr-crossfade',
+  fade_black: 'st-tr-fade-black',
+  loop_seam: 'st-tr-loop-seam',
+  cut: '',
 }
 
 export const DEFAULT_MIX: AudioMix = {
@@ -274,29 +253,56 @@ export const DEFAULT_MIX: AudioMix = {
   voice: 100,
   speed: 1,
   bgm: 35,
-  sfx: 80,
   duck_level: 0.2,
   suppress_vocals: false,
   bgm_offset_sec: 0,
   bgm_fade_in: 0.4,
   bgm_fade_out: 0.8,
 }
-export const LBL = 'text-[10px] font-mono font-semibold uppercase tracking-wider text-slate-500'
-export const BORDER = 'border border-[#E2E8F0]'
-export const BG_CARD = 'bg-white'
-export const TXT_MAIN = 'text-[#07090E]'
-export const ACT = 'bg-white text-[#07090E]'
-export const ACT_CYAN = 'border-[#0A192F] bg-[#0A192F]/10 text-[#0A192F] ring-1 ring-[#0A192F] font-semibold'
-export const CARD = `p-3.5 rounded-2xl ${BORDER} ${BG_CARD} shadow-xs`
-export const BOX = 'p-2 rounded-lg border border-[#E2E8F0] bg-[#F7F9FC]'
-export const INP = 'w-full px-3 py-1.5 rounded-xl bg-white border border-[#CBD5E1] text-xs text-[#07090E] placeholder-slate-400 focus:border-[#0A192F] focus:outline-none'
-export const BTN_SEC = 'px-2.5 py-1 rounded-xl text-xs font-medium border border-[#E2E8F0] bg-white text-[#07090E] hover:bg-[#F1F5F9] cursor-pointer inline-flex items-center gap-1'
-export const CIRC_BTN = 'rounded-full flex items-center justify-center cursor-pointer'
-export const BTN_PRI = 'py-1.5 rounded-xl text-xs font-semibold bg-[#0A192F] hover:bg-[#0F2544] text-white disabled:opacity-50 cursor-pointer'
-export const T_BLOCK = 'absolute inset-y-0.5 rounded px-1.5 flex items-center text-[9px] truncate border'
-export const SUB_BTN = (sel: boolean) => (sel ? 'bg-[#0A192F] text-white border border-[#0A192F] font-bold' : 'border border-[#E2E8F0] text-slate-600')
+export const LBL = 'st-lbl'
+export const BORDER = 'st-bdr'
+export const TXT_MAIN = 'st-txt'
+export const ACT = 'st-chip-on'
+export const ACT_CYAN = 'st-act'
+export const CARD = 'st-card'
+export const BOX = 'st-box'
+export const INP = 'st-inp'
+export const BTN_SEC = 'st-btn-sec'
+export const CIRC_BTN = 'st-circ'
+export const BTN_PRI = 'st-btn-pri'
+export const T_BLOCK = 'st-tblock'
+export const SUB_BTN = (sel: boolean) => (sel ? 'st-chip st-chip-on' : 'st-chip')
 export const fmt = (s: number) => `${~~(s / 60)}:${String(~~(s % 60)).padStart(2, '0')}`
 export const baseName = (p: string) => p.split(/[\\/]/).pop() || p
+
+export function useTtsPreview(voiceId: string, voiceSettings?: ElevenLabsVoiceSettings) {
+  const audRef = useRef<HTMLAudioElement | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [playing, setPlaying] = useState(false)
+  const [warn, setWarn] = useState('')
+  useEffect(() => () => { audRef.current?.pause(); audRef.current = null }, [])
+  const togglePreview = async () => {
+    if (playing) { audRef.current?.pause(); setPlaying(false); return }
+    if (busy) return
+    setBusy(true)
+    setWarn('')
+    try {
+      const body = voiceSettings ? { voice_id: voiceId, voice_settings: voiceSettings } : { voice_id: voiceId }
+      const res = await getIpcClient().proxyRequest('POST', '/api/v1/channels/tts-preview', body)
+      if (!res || res.status >= 400) { setWarn('Ses önizleme başarısız.'); return }
+      const b = (res.body ?? {}) as { audio_path?: string; tts_mode?: TtsMode; tts_notice?: string }
+      if (b.tts_mode === 'fallback') setWarn(b.tts_notice || 'Neural TTS yok; geçici sessiz WAV önizleniyor.')
+      if (!b.audio_path) { setWarn('Önizleme ses yolu boş döndü.'); return }
+      audRef.current?.pause()
+      const aud = new Audio(toSafeAssetUrl(b.audio_path))
+      aud.onended = () => setPlaying(false)
+      audRef.current = aud
+      setPlaying(true)
+      await aud.play().catch(() => { setPlaying(false); setWarn('Tarayıcı ses önizlemeyi çalamadı.') })
+    } catch { setWarn('Önizleme servisine bağlanılamadı.') } finally { setBusy(false) }
+  }
+  return { previewBusy: busy, previewPlaying: playing, previewWarn: warn, togglePreview }
+}
 
 export const fmtSrt = (s: number) => {
   const m = String(~~((s % 3600) / 60)).padStart(2, '0')
@@ -318,8 +324,8 @@ export const MiniGrid: FC<{ cols: 2 | 3; data: readonly (readonly [string, strin
   <div className={`grid ${cols === 3 ? 'grid-cols-3' : 'grid-cols-2'} gap-1.5 pt-1 text-center text-[10px] font-mono`}>
     {data.map(([k, v]) => (
       <div key={k} className={BOX}>
-        <span className="text-slate-500 block text-[8px]">{k}</span>
-        <span className="font-bold text-[#07090E]">{v}</span>
+        <span className="text-[#64748B] block text-[8px]">{k}</span>
+        <span className="font-bold st-txt">{v}</span>
       </div>
     ))}
   </div>
@@ -330,71 +336,108 @@ export const SlotPreview: FC<{
   path: string
   label: string
   fitMode?: 'cover' | 'contain'
-}> = ({ type, path, label, fitMode = 'cover' }) => {
+  cropX?: number
+  cropY?: number
+  scale?: number
+  clipSpeed?: number
+  clipVolume?: number
+  isPlaying?: boolean
+  seekVersion?: number
+  initialRelSec?: number
+  slotStartSec?: number
+  mediaOffsetSec?: number
+  speed?: number
+  referenceFrame?: string
+}> = ({
+  type, path, label, fitMode = 'cover', cropX = 50, cropY = 50, scale = 100,
+  clipSpeed = 1, clipVolume = 100, isPlaying = false, seekVersion = 0, initialRelSec = 0,
+  slotStartSec = 0, mediaOffsetSec = 0, speed = 1, referenceFrame,
+}) => {
   const u = toSafeAssetUrl(path)
   const isVid = type === 'video'
-  const el = (cls: string) => (isVid ? <video src={u || undefined} className={cls} autoPlay muted loop playsInline /> : <img src={u || undefined} alt={label} className={cls} />)
+  const vRef = useRef<HTMLVideoElement>(null)
+  const relRef = useRef(initialRelSec)
+  const lastSeekVerRef = useRef(seekVersion)
+  const lastUrlRef = useRef(u)
+  relRef.current = initialRelSec
+
+  const seekToTarget = (v: HTMLVideoElement, relSec: number, force: boolean) => {
+    const relTime = Math.max(0, relSec) * clipSpeed + mediaOffsetSec
+    const target = Number.isFinite(v.duration) && v.duration > 0 ? relTime % v.duration : relTime
+    if (force || v.readyState < 1 || !Number.isFinite(v.currentTime) || Math.abs(v.currentTime - target) > 0.18) {
+      try { v.currentTime = target } catch { /* ignore unready seek */ }
+    }
+  }
+
+  useEffect(() => {
+    const v = vRef.current
+    if (!isVid || !v) return
+    const manual = seekVersion !== lastSeekVerRef.current
+    const urlChanged = u !== lastUrlRef.current
+    lastSeekVerRef.current = seekVersion
+    lastUrlRef.current = u
+    seekToTarget(v, relRef.current, manual || urlChanged || !isPlaying)
+  }, [isVid, u, slotStartSec, mediaOffsetSec, seekVersion])
+
+  useEffect(() => {
+    const v = vRef.current
+    if (!isVid || !v || isPlaying) return
+    seekToTarget(v, initialRelSec, true)
+  }, [isVid, isPlaying, initialRelSec, clipSpeed, mediaOffsetSec])
+
+  useEffect(() => {
+    const v = vRef.current
+    if (!isVid || !v) return
+    v.playbackRate = Math.max(0.25, Math.min(4, speed * clipSpeed))
+    v.volume = Math.max(0, Math.min(1, clipVolume / 100))
+    v.muted = !isPlaying || clipVolume <= 0
+    if (isPlaying) {
+      if (v.paused) void v.play().catch(() => {})
+    } else {
+      v.pause()
+    }
+  }, [isVid, isPlaying, u, speed, clipSpeed, clipVolume])
+
+  const mediaStyle = {
+    ...(fitMode === 'cover' ? { objectPosition: `${cropX}% ${cropY}%` } : {}),
+    ...(scale > 100 ? { transform: `scale(${scale / 100})` } : {}),
+  }
+  const el = (cls: string) =>
+    isVid ? (
+      <video
+        ref={vRef}
+        src={u || undefined}
+        className={cls}
+        style={mediaStyle}
+        muted={!isPlaying || clipVolume <= 0}
+        loop
+        playsInline
+        preload="metadata"
+        onLoadedMetadata={(e) => {
+          seekToTarget(e.currentTarget, relRef.current, false)
+          if (isPlaying && e.currentTarget.paused) void e.currentTarget.play().catch(() => {})
+        }}
+      />
+    ) : (
+      <img src={u || undefined} alt={label} className={cls} style={mediaStyle} />
+    )
   if (fitMode === 'contain') {
+    const bgImgUrl = !isVid ? u : (referenceFrame ? toSafeAssetUrl(referenceFrame) : '')
     return (
-      <div className="relative w-full h-full overflow-hidden bg-black flex items-center justify-center">
-        {el('absolute inset-0 w-full h-full object-cover blur-2xl opacity-40 scale-125')}
+      <div className="relative w-full h-full overflow-hidden bg-[#07090E] flex items-center justify-center">
+        {bgImgUrl && <img src={bgImgUrl} alt="" aria-hidden="true" className="absolute inset-0 w-full h-full object-cover blur-2xl opacity-40 scale-125" />}
         {el('relative z-10 max-w-full max-h-full object-contain')}
       </div>
     )
   }
-  return el('w-full h-full object-cover')
+  return el('block w-full h-full object-cover')
 }
 
 export const CopyBtn: FC<{ id: string; text: string; copied: boolean; onCopy: (id: string, text: string) => void }> = ({ id, text, copied, onCopy }) => (
-  <button type="button" onClick={(e) => { e.stopPropagation(); onCopy(id, text) }} className="cursor-pointer flex items-center gap-1 text-[9px] font-semibold text-slate-500 hover:text-[#0A192F]" title="Kopyala">
+  <button type="button" onClick={(e) => { e.stopPropagation(); onCopy(id, text) }} className="cursor-pointer flex items-center gap-1 text-[10px] font-semibold text-[#64748B] hover:text-[#0A192F]" title="Kopyala">
     <AppIcon name={copied ? 'check' : 'copy'} className="w-2.5 h-2.5 text-[#0A192F]" />
     <span>{copied ? 'Kopyalandı' : 'Kopyala'}</span>
   </button>
-)
-
-export const SlotMediaPicker: FC<{
-  title: string
-  type: 'image' | 'video'
-  path?: string
-  label: string
-  fitMode?: 'cover' | 'contain'
-  onFit?: () => void
-  onPick: () => void
-  onClear: () => void
-}> = ({ title, type, path, label, fitMode, onFit, onPick, onClear }) => (
-  <div className="space-y-1.5">
-    <span className={LBL}>{title}</span>
-    {path ? (
-      <div className={`flex items-center justify-between gap-2 p-2 rounded-xl bg-[#F7F9FC] ${BORDER}`}>
-        <div className="flex items-center gap-2 min-w-0">
-          <div className={`w-8 h-8 rounded-lg overflow-hidden shrink-0 ${BORDER}`}>
-            <SlotPreview type={type} path={path} label={label} />
-          </div>
-          <span className="text-xs font-mono text-[#07090E] truncate max-w-[140px]">{baseName(path)}</span>
-        </div>
-        <div className="flex items-center gap-1 shrink-0">
-          {onFit && (
-            <button type="button" onClick={onFit} className={`${BTN_SEC} px-2 py-1 text-[10px]`}>
-              {fitMode === 'contain' ? 'Sığdır' : 'Dolgu'}
-            </button>
-          )}
-          <button type="button" onClick={onPick} className={`${BTN_SEC} px-2 py-1 text-[10px]`}>Değiştir</button>
-          <button type="button" onClick={onClear} className="w-6 h-6 rounded-lg text-slate-400 hover:text-red-500 flex items-center justify-center cursor-pointer" title="Kaldır">
-            <AppIcon name="close" className="w-3 h-3" />
-          </button>
-        </div>
-      </div>
-    ) : (
-      <button
-        type="button"
-        onClick={onPick}
-        className="w-full py-2.5 rounded-xl border border-dashed border-[#0A192F]/40 bg-[#0A192F]/5 hover:bg-[#0A192F]/10 text-[#0A192F] font-medium text-xs cursor-pointer flex items-center justify-center gap-1.5"
-      >
-        <AppIcon name="plus" className="w-3.5 h-3.5" />
-        <span>Görsel / Video Yükle</span>
-      </button>
-    )}
-  </div>
 )
 
 export { ResultPlayer } from './StudioResultPlayer'

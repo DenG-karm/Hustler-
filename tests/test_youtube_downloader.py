@@ -1,7 +1,8 @@
-"""YouTubeDownloader: gerçek argüman/URL/çıktı mantığı; yalnızca yt-dlp alt süreci sahtelenir."""
+"""YouTubeDownloader: gerçek in-process yt-dlp / URL / çıktı sözleşmesi testleri."""
 
 import asyncio
 from pathlib import Path
+import time
 
 import pytest
 
@@ -14,32 +15,40 @@ from services.core.hustler.infrastructure.youtube_downloader import (
 URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
 
-class FakeProc:
-    def __init__(self, returncode: int, out: bytes = b"", err: bytes = b"", hang: bool = False) -> None:
-        self.returncode: int | None = returncode
-        self._out, self._err, self._hang = out, err, hang
-        self.killed = False
+def _patch_ydl(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    result_path: Path | None = None,
+    exc: Exception | None = None,
+    sleep_sec: float = 0.0,
+) -> list[dict[str, object]]:
+    calls: list[dict[str, object]] = []
 
-    async def communicate(self) -> tuple[bytes, bytes]:
-        if self._hang:
-            await asyncio.sleep(60)
-        return self._out, self._err
+    class FakeYdl:
+        def __init__(self, opts: dict[str, object]) -> None:
+            self.opts = opts
+            calls.append(opts)
 
-    def kill(self) -> None:
-        self.killed = True
+        def __enter__(self) -> "FakeYdl":
+            return self
 
-    async def wait(self) -> int:
-        return 0
+        def __exit__(self, *_a: object) -> None:
+            return None
 
+        def extract_info(self, url: str, download: bool = True) -> dict[str, object]:
+            _ = (url, download)
+            if sleep_sec > 0:
+                time.sleep(sleep_sec)
+            if exc is not None:
+                raise exc
+            if result_path is None:
+                return {}
+            return {"requested_downloads": [{"filepath": str(result_path)}]}
 
-def _patch_spawn(monkeypatch: pytest.MonkeyPatch, proc: FakeProc) -> list[tuple[str, ...]]:
-    calls: list[tuple[str, ...]] = []
+        def prepare_filename(self, _info: object) -> str:
+            return str(result_path) if result_path is not None else ""
 
-    async def fake(*args: str, **kwargs: object) -> FakeProc:
-        calls.append(args)
-        return proc
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake)
+    monkeypatch.setattr("services.core.hustler.infrastructure.youtube_downloader.yt_dlp.YoutubeDL", FakeYdl)
     return calls
 
 
@@ -78,30 +87,31 @@ def test_video_args_merge_to_mp4_and_cap_short_side_at_1080() -> None:
 
     assert args[args.index("--merge-output-format") + 1] == "mp4"
     assert args[args.index("-S") + 1].startswith("res:1080")
-    assert "height<=" not in args[args.index("-f") + 1]  # dikey 1080x1920'yi elemesin
+    assert "height<=" not in args[args.index("-f") + 1]
     assert "-x" not in args
 
 
-async def test_download_returns_path_printed_by_ytdlp(
+async def test_download_returns_path_from_ydl_extract_info(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    media = tmp_path / "dl" / "abc.mp3"
+    media = tmp_path / "dl" / "abc.mp4"
     media.parent.mkdir()
-    media.write_bytes(b"ID3data")
-    calls = _patch_spawn(monkeypatch, FakeProc(0, out=f"{media}\n".encode()))
+    media.write_bytes(b"MP4DATA")
+    calls = _patch_ydl(monkeypatch, result_path=media)
 
-    path = await YouTubeDownloader(str(tmp_path / "dl")).download(URL, "audio")
+    path = await YouTubeDownloader(str(tmp_path / "dl")).download(URL, "video")
 
     assert path == str(media)
-    assert URL in calls[0] and "mp3" in calls[0]
+    assert calls[0]["merge_output_format"] == "mp4"
+    assert calls[0]["noplaylist"] is True
 
 
-async def test_download_failure_includes_exit_code_and_stderr(
+async def test_download_failure_raises_youtube_download_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _patch_spawn(monkeypatch, FakeProc(1, err=b"ERROR: Video unavailable"))
+    _patch_ydl(monkeypatch, exc=RuntimeError("ERROR: Video unavailable"))
 
-    with pytest.raises(YouTubeDownloadError, match="1.*Video unavailable"):
+    with pytest.raises(YouTubeDownloadError, match="Video unavailable"):
         await YouTubeDownloader(str(tmp_path)).download(URL)
 
 
@@ -110,28 +120,25 @@ async def test_download_fails_when_reported_file_is_missing_or_empty(
 ) -> None:
     empty = tmp_path / "empty.mp3"
     empty.write_bytes(b"")
-    _patch_spawn(monkeypatch, FakeProc(0, out=f"{empty}\n".encode()))
+    _patch_ydl(monkeypatch, result_path=empty)
 
     with pytest.raises(YouTubeDownloadError, match="bulunamadı"):
         await YouTubeDownloader(str(tmp_path)).download(URL)
 
 
-async def test_timeout_kills_the_child_process(
+async def test_timeout_raises_timeout_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    proc = FakeProc(0, hang=True)
-    _patch_spawn(monkeypatch, proc)
+    _patch_ydl(monkeypatch, sleep_sec=0.3)
 
     with pytest.raises(asyncio.TimeoutError):
         await YouTubeDownloader(str(tmp_path), timeout_sec=0.05).download(URL)
 
-    assert proc.killed
 
-
-async def test_invalid_url_never_spawns_a_process(
+async def test_invalid_url_never_invokes_ydl(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    calls = _patch_spawn(monkeypatch, FakeProc(0))
+    calls = _patch_ydl(monkeypatch)
 
     with pytest.raises(ValueError):
         await YouTubeDownloader(str(tmp_path)).download("https://evil.example/x")

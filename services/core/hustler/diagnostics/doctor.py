@@ -21,6 +21,7 @@ from pydantic.dataclasses import dataclass
 
 from services.core.hustler.contracts.base import StrictContractMixin
 from services.core.hustler.db.engine import Database
+from services.core.hustler.infrastructure.win_proc import win_popen_kwargs
 
 
 @dataclass
@@ -58,7 +59,7 @@ def _check_ffmpeg() -> tuple[bool, str | None]:
     if not ff_path:
         return False, None
     try:
-        res = subprocess.run([ff_path, "-version"], capture_output=True, text=True, timeout=5, check=False)
+        res = subprocess.run([ff_path, "-version"], capture_output=True, text=True, timeout=5, check=False, **win_popen_kwargs())
         if res.returncode == 0 and res.stdout:
             return True, res.stdout.splitlines()[0].strip()
     except Exception:
@@ -71,7 +72,7 @@ def _check_ytdlp() -> tuple[bool, str | None]:
     if not yt_path:
         return False, None
     try:
-        res = subprocess.run([yt_path, "--version"], capture_output=True, text=True, timeout=5, check=False)
+        res = subprocess.run([yt_path, "--version"], capture_output=True, text=True, timeout=5, check=False, **win_popen_kwargs())
         if res.returncode == 0 and res.stdout:
             return True, res.stdout.strip()
     except Exception:
